@@ -1,3 +1,10 @@
+# 1.6.0 — 17 December 2026
+
+- Replaced translation, recording and source editing with live meeting questions, instant timestamped catch-up and follow-ups. Chat runs separately from capture.
+- Centered the current caption, preserved manual scrollback and added Back to live. Interim updates wrap only the changed text.
+- Added local Ollama and optional Gemini or Groq streaming chat, cancellation, meeting reset and timing metrics. Existing cloud translation choices do not enable meeting chat uploads.
+- Updated the Windows updater to back up and retire unmodified 1.5 translation files. The dependency lock is unchanged.
+
 # 1.5.0 — 17 November 2026
 
 - Text-focused native HUD: shared 15 pt caption font, stable interim/final geometry, hover/keyboard controls and optional source drawer.

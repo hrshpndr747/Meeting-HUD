@@ -18,36 +18,31 @@ class SettingsPanel(QWidget):
         super().__init__()
         self.config = config
         self.stage = "live"
-        self.providers = {"live": config.backend, "dictation": config.dictation_backend,
-                          "text": config.text_translator}
+        self.providers = {"live": config.backend, "text": config.chat_provider}
         self.models = {
             ("live", "local"): config.model if config.backend == "local" else "small",
             ("live", "groq"): config.model if config.backend == "groq" else "whisper-large-v3",
             ("live", "gemini"): config.model if config.backend == "gemini" else "gemini-3.5-transcribe-live",
-            ("dictation", "local"): config.dictation_model if config.dictation_backend == "local" else "large-v3",
-            ("dictation", "groq"): config.dictation_model if config.dictation_backend == "groq" else "whisper-large-v3",
-            ("dictation", "gemini"): config.dictation_model if config.dictation_backend == "gemini" else "gemini-3.5-transcribe",
             ("text", "ollama"): config.ollama_model, ("text", "gemini"): config.gemini_model,
             ("text", "groq"): config.text_model,
         }
-        self.languages = {"live": config.transcript_language or "auto", "dictation": config.translation_language or "auto"}
+        self.language = config.transcript_language or "auto"
         self.keys = {"gemini": config.gemini_api_key, "groq": config.groq_api_key}
         self.key_updates = {}
         self.token = 0
         self.mic_token = 0
         self.microphone = config.microphone
-        self._rendering = False
         self.device = config.device
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        title = QLabel("Choose a model for each step. Local processing has no API charges.")
+        title = QLabel("Settings   ·   Capture paused   ·   Saving restarts the HUD and clears this meeting.")
         title.setWordWrap(True)
         layout.addWidget(title)
         stages = QHBoxLayout()
         group = QButtonGroup(self)
         self.stage_buttons = {}
-        for label, stage in (("Live Transcript", "live"), ("Recognize my speech", "dictation"), ("English translation", "text")):
+        for label, stage in (("Live transcript", "live"), ("Meeting chat", "text")):
             button = QPushButton(label)
             button.setCheckable(True)
             button.setChecked(stage == self.stage)
@@ -107,7 +102,7 @@ class SettingsPanel(QWidget):
         self.language_edit.setMaxLength(4)
         self.language_edit.setMaximumWidth(70)
         self.language_edit.setPlaceholderText("hi / auto")
-        self.language_edit.textEdited.connect(lambda value: self.languages.__setitem__(self.stage, value))
+        self.language_edit.textEdited.connect(lambda value: setattr(self, "language", value))
         speech_row.addWidget(self.language_edit)
         speech_row.addStretch()
         self.device_group = QButtonGroup(self)
@@ -157,19 +152,6 @@ class SettingsPanel(QWidget):
         self.glossary.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         mic_layout.addWidget(self.glossary)
         layout.addWidget(self.mic_panel)
-        self.streaming = QCheckBox("Translate while recording · Gemini speech + Gemini text")
-        self.streaming.setChecked(config.translation_streaming)
-        layout.addWidget(self.streaming)
-        self.fast = QCheckBox("Use the lowest supported Gemini thinking setting")
-        self.fast.setChecked(config.translation_fast)
-        layout.addWidget(self.fast)
-        live_row = QHBoxLayout()
-        live_row.addWidget(QLabel("Streaming speech model"))
-        self.live_model = QLineEdit(config.dictation_live_model)
-        self.live_model.setMaxLength(240)
-        self.live_model.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        live_row.addWidget(self.live_model)
-        layout.addLayout(live_row)
         appearance = QHBoxLayout()
         appearance.addWidget(QLabel("Caption size (pt)"))
         self.font_size = QSpinBox()
@@ -188,7 +170,7 @@ class SettingsPanel(QWidget):
         self.cloud = QCheckBox("Allow selected cloud services (provider charges/quotas may apply)")
         self.cloud.setChecked(config.cloud_enabled)
         layout.addWidget(self.cloud)
-        privacy = QLabel("Cloud speech sends audio; cloud translation sends recognized text. Local has no API charges.\nKeys are encrypted for your Windows account; model access and free quota depend on the provider.")
+        privacy = QLabel("Cloud speech sends audio. Cloud chat sends selected captions, your question and recent chat turns when you ask. Catch up stays local. Keys are encrypted for this Windows account.")
         privacy.setWordWrap(True)
         privacy.setStyleSheet("color: #A4A7B3; font-size: 10px;")
         layout.addWidget(privacy)
@@ -219,7 +201,6 @@ class SettingsPanel(QWidget):
 
     def _render(self):
         self.token += 1  # Pending network replies cannot populate another stage/provider.
-        self._rendering = True
         provider = self.providers[self.stage]
         allowed = ("ollama", "gemini", "groq") if self.stage == "text" else ("local", "groq", "gemini")
         for name, button in self.provider_buttons.items():
@@ -233,17 +214,16 @@ class SettingsPanel(QWidget):
         self.mic_panel.setVisible(self.stage != "text")
         for button in self.device_group.buttons():
             button.setVisible(provider == "local")
-        self.language_edit.setText(self.languages.get(self.stage, "auto"))
+        self.language_edit.setText(self.language)
         self.model_list.clear()
         self.refresh.setEnabled(True)
         if provider == "local":
             self.model_list.addItems(LOCAL_MODELS)
             self.message.setText("small: faster live captions · large-v2 / large-v3: more compute, stronger recognition. Models download on first use.")
         elif provider == "ollama":
-            self.message.setText("Load models lists installed local Ollama models. Example: ollama pull qwen3:4b-instruct")
+            self.message.setText("Start Ollama and choose an installed model. Catch up also works without a model.")
         else:
             self.message.setText("Load models checks your key. Returned IDs still depend on access, region and quota; generation may be billed.")
-        self._rendering = False
 
     def _model_edited(self, value):
         self.models[(self.stage, self.providers[self.stage])] = value.strip()
@@ -294,8 +274,7 @@ class SettingsPanel(QWidget):
         try:
             for key in self.keys.values():
                 validate_key(key)
-            for value in self.languages.values():
-                language(value)
+            language(self.language)
             if any(p in ("groq", "gemini") for p in self.providers.values()):
                 if not self.cloud.isChecked():
                     raise ValueError("Enable cloud services for your selected API providers, or choose Local Whisper/Ollama.")
@@ -305,16 +284,12 @@ class SettingsPanel(QWidget):
                 if self.providers["text"] == "gemini" and not self.models[("text", "gemini")]:
                     raise ValueError("Load and select a Gemini model first.")
             values = {"backend": self.providers["live"], "model": self.models[("live", self.providers["live"])],
-                      "dictation_backend": self.providers["dictation"], "dictation_model": self.models[("dictation", self.providers["dictation"])],
-                      "text_translator": self.providers["text"], "ollama_model": self.models[("text", "ollama")],
+                      "chat_provider": self.providers["text"], "ollama_model": self.models[("text", "ollama")],
                       "text_model": self.models[("text", "groq")], "gemini_model": self.models[("text", "gemini")],
                       "device": self.device, "cloud_enabled": "1" if self.cloud.isChecked() else "0",
-                      "transcript_language": self.languages["live"], "translation_language": self.languages["dictation"],
+                      "transcript_language": self.language,
                       "microphone": self.microphone, "noise_suppression": "1" if self.noise.isChecked() else "0",
                       "initial_prompt": self.glossary.text().strip(),
-                      "translation_streaming": "1" if self.streaming.isChecked() else "0",
-                      "translation_fast": "1" if self.fast.isChecked() else "0",
-                      "dictation_live_model": self.live_model.text().strip(),
                       "caption_font_pt": str(self.font_size.value()), "caption_lines": str(self.caption_lines.value())}
             self.saved.emit({"preferences": values, "keys": dict(self.key_updates)})
         except ValueError as exc:

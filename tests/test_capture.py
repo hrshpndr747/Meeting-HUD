@@ -7,7 +7,7 @@ import numpy as np
 from support import wait_for
 from audio_capture import AudioCaptureWorker
 from config import AppConfig
-from pipeline import Mode, PipelineState, Source
+from pipeline import PipelineState, Source
 
 
 class FakeStream:
@@ -91,12 +91,12 @@ class CaptureTests(unittest.TestCase):
         wait_for(lambda: len(FakePortAudio.streams) >= 2)
         return state, worker
 
-    def test_mode_and_pause_close_unneeded_streams_and_stop_cleanly(self):
+    def test_reset_and_pause_close_unneeded_streams_and_stop_cleanly(self):
         state, worker = self.start_capture()
         initial = list(FakePortAudio.streams)
-        state.update(mode=Mode.TRANSLATION)
+        state.invalidate()
         wait_for(lambda: all(stream.closed for stream in initial))
-        self.assertEqual(len(FakePortAudio.streams), 2)
+        wait_for(lambda: len(FakePortAudio.streams) == 4)
         state.update(paused=True)
         wait_for(lambda: all(stream.closed for stream in FakePortAudio.streams))
         worker.request_stop()

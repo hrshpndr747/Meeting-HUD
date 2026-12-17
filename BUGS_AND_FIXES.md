@@ -1,4 +1,4 @@
-> Historical 1.4 documentation retained for reference. For the 1.5.0 update, use README.md, UPGRADE.md, TESTING-1.5.md and VALIDATION-1.5.md. Old UI descriptions and prior test counts below do not describe this release.
+> Historical documentation for version 1.4. For the current release see [README.md](README.md), [UPGRADE.md](UPGRADE.md) and [TESTING-1.6.md](TESTING-1.6.md).
 
 # Meeting HUD — Comprehensive Bugs & Issues Resolution Report
 

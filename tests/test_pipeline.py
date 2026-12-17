@@ -5,20 +5,20 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 from config import AppConfig
-from pipeline import AudioChunk, Mode, PipelineState, Source, drain, expired, put_latest
+from pipeline import AudioChunk, PipelineState, Source, drain, expired, put_latest
 
 
 class PipelineTests(unittest.TestCase):
-    def test_control_epoch_rejects_stale_and_wrong_source_audio(self):
+    def test_control_epoch_rejects_stale_audio_when_reset(self):
         state = PipelineState()
         self.assertFalse(state.snapshot().accepts(Source.MIC))
         ready = state.update(ready=True)
         self.assertTrue(state.accepts(ready.epoch, Source.SYSTEM))
         self.assertEqual(state.update(ready=True).epoch, ready.epoch)
-        translation = state.update(mode=Mode.TRANSLATION)
+        fresh = state.invalidate()
         self.assertFalse(state.accepts(ready.epoch, Source.MIC))
-        self.assertTrue(translation.accepts(Source.MIC))
-        self.assertFalse(translation.accepts(Source.SYSTEM))
+        self.assertTrue(fresh.accepts(Source.MIC))
+        self.assertTrue(fresh.accepts(Source.SYSTEM))
         self.assertFalse(state.update(paused=True).accepts(Source.MIC))
         self.assertFalse(state.update(stopped=True, paused=False).accepts(Source.MIC))
 
@@ -33,7 +33,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(queue.empty())
 
     def test_old_queued_audio_expires(self):
-        chunk = AudioChunk(np.zeros(16000, dtype=np.float32), Source.MIC, Mode.TRANSCRIPT,
+        chunk = AudioChunk(np.zeros(16000, dtype=np.float32), Source.MIC,
                            1, time.monotonic() - 9, time.monotonic() - 8)
         self.assertTrue(expired(chunk, 5))
         self.assertFalse(expired(chunk, 20))
@@ -41,8 +41,8 @@ class PipelineTests(unittest.TestCase):
     def test_defaults_and_environment_validation(self):
         with patch.dict(os.environ, {}, clear=True):
             config = AppConfig.from_env()
-        self.assertEqual((config.model, config.translation_language, config.device), ("small", "hi", "auto"))
-        for values in ({"HUD_DICTATION_MODEL": "small.en"}, {"HUD_MODEL": ""},
+        self.assertEqual((config.model, config.transcript_language, config.device), ("small", None, "auto"))
+        for values in ({"HUD_CHAT_PROVIDER": "unknown"}, {"HUD_MODEL": ""},
                        {"HUD_PAUSE_MS": "100"}, {"HUD_BACKEND": "groq"}, {"HUD_MIN_CHUNK_MS": "200"}):
             with self.subTest(values=values), patch.dict(os.environ, values, clear=True):
                 with self.assertRaises(ValueError):

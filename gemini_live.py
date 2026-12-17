@@ -14,7 +14,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from audio_dsp import AudioProcessor, VadOutput
 from gemini_protocol import input_transcripts, live_setup
 from network_io import provider_error
-from pipeline import Mode, Source, SpeechResult, drain, put_latest
+from pipeline import Source, SpeechResult, drain, put_latest
 
 
 @dataclass(frozen=True)
@@ -107,6 +107,7 @@ class LiveFailure(RuntimeError):
 
 
 class GeminiLiveWorker(QThread):
+    ready = pyqtSignal(str)
     result = pyqtSignal(object)
     partial = pyqtSignal(object)
     status = pyqtSignal(str)
@@ -130,7 +131,7 @@ class GeminiLiveWorker(QThread):
 
     def _current(self, source, identity):
         snap = self.state.snapshot()
-        return (not self.stop_event.is_set() and snap.mode == Mode.TRANSCRIPT
+        return (not self.stop_event.is_set()
                 and snap.epoch == identity[0] and snap.accepts(source)
                 and self.bus.current(source) == identity)
 
@@ -173,7 +174,7 @@ class GeminiLiveWorker(QThread):
                     return
                 if final:
                     self.partial.emit(LivePartial(identity[0], source, ""))
-                    self.result.emit(SpeechResult(text, source, Mode.TRANSCRIPT, identity[0], 0, 0, 0))
+                    self.result.emit(SpeechResult(text, source, identity[0], 0, 0, 0))
                 else:
                     self.partial.emit(LivePartial(identity[0], source, text))
             # Do not use turnComplete as an input-transcript boundary: final input
@@ -244,7 +245,7 @@ class GeminiLiveWorker(QThread):
                         except Exception as exc:
                             if not self._current(source, identity):
                                 # A queued auth/quota failure belongs to the old
-                                # stream, not the mode the user has just selected.
+                                # stream, not the current capture session.
                                 retries.pop(source, None)
                                 delays[source] = .5
                                 continue
@@ -287,6 +288,8 @@ class GeminiLiveWorker(QThread):
             self.fault.emit("Gemini live captions require a key and cloud permission. Open Settings or choose Local Whisper.")
             return
         try:
+            self.state.update(ready=True)
+            self.ready.emit("Gemini streaming captions")
             asyncio.run(self._run_async())
         except Exception:
             self.fault.emit("Gemini live worker stopped. Check dependencies and model settings, then restart.")

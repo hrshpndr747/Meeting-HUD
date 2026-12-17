@@ -9,6 +9,16 @@ def tone(seconds, rate=16000, frequency=440, amplitude=0.2):
 
 
 class ResamplingTests(unittest.TestCase):
+    def test_resampler_flush_preserves_original_duration_and_last_word(self):
+        for rate in (16000, 44100, 48000):
+            with self.subTest(rate=rate):
+                signal = tone(.613, rate)
+                resampler = StreamingResampler(rate, 1)
+                output = np.concatenate((resampler.feed(signal.tobytes()), resampler.flush()))
+                self.assertLessEqual(abs(len(output) - .613 * 16000), 1)
+                self.assertGreater(float(np.sqrt(np.mean(output[-200:]**2))), .1)
+                self.assertEqual(len(resampler.flush()), 0)
+
     def test_irregular_callback_boundaries_match_continuous_resampling(self):
         for rate in (8000, 16000, 44100, 48000, 96000):
             with self.subTest(rate=rate):

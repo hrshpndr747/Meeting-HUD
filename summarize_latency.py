@@ -37,14 +37,16 @@ def summarize(paths):
                     if row.get('run_id'):
                         runs.add(row['run_id'])
                     final = 'final' if row.get('final') else 'draft'
-                    mappings = {'translation_first_text': ('elapsed_ms', 'source_to_first_ms'),
+                    mappings = {'chat_replay': ('elapsed_ms',), 'chat_matches': ('elapsed_ms',),
+                                'chat_first_text': ('elapsed_ms',), 'chat_completed': ('elapsed_ms',),
+                                'translation_first_text': ('elapsed_ms', 'source_to_first_ms'),
                                 'translation_completed': ('elapsed_ms',),
                                 'recording_translation_completed': ('elapsed_ms',)}
                     for field in mappings.get(row['event'], ()):
                         value = row.get(field)
                         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
                             key = row['event'] + '.' + field
-                            if row['event'] != 'recording_translation_completed':
+                            if row['event'] in ('translation_first_text', 'translation_completed'):
                                 key += '.' + final
                             durations[key].append(value)
                 except (ValueError, TypeError, KeyError):
@@ -54,10 +56,8 @@ def summarize(paths):
             'timings_ms': {key: {'count': len(values), 'p50': percentile(values, .5),
                 'p95': percentile(values, .95), 'minimum': round(min(values), 2),
                 'maximum': round(max(values), 2)} for key, values in sorted(durations.items())},
-            'notes': ['Request timing starts before HTTP connection/request and includes any bounded retry.',
-                      'Source-to-first starts at the selected ASR hypothesis revision, not physical speech onset.',
-                      'Recording completion measures from capture end; it is not full audio-to-meaning latency.',
-                      'Draft/final refers to source status at request start. Drafts may be revised or cancelled.',
+            'notes': ['Chat timing starts at question submission. First text measures availability before screen paint.',
+                      'Legacy draft/final metrics refer to earlier releases.',
                       'Quantiles describe successful observations only. Compare failures and cancellations separately.',
                       'These logs do not measure semantic accuracy or exact screen-paint latency.']}
 

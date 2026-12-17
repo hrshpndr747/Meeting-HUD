@@ -10,8 +10,6 @@ def prepare(config):
     selected = set()
     if config.backend == "local":
         selected.add(config.model)
-    if config.dictation_backend == "local":
-        selected.add(config.dictation_model)
     if config.offline and selected:
         raise ValueError("Disable HUD_OFFLINE while preparing uncached models.")
     if selected:
@@ -23,11 +21,11 @@ def prepare(config):
                 continue
             print(f"Downloading selected Whisper model: {model}", flush=True)
             download_model(model, cache_dir=config.model_cache)
-    if config.text_translator == "ollama":
+    if config.chat_provider == "ollama":
         executable = shutil.which("ollama")
         if not executable:
             raise RuntimeError("Install and start Ollama, then run prepare_models.bat again.")
-        print(f"Preparing selected local English model: {config.ollama_model}", flush=True)
+        print(f"Preparing selected local chat model: {config.ollama_model}", flush=True)
         # Argument list, no shell. Model validation rejects cloud tags.
         result = subprocess.run([executable, "pull", config.ollama_model], check=False)
         if result.returncode:

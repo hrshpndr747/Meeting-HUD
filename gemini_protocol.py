@@ -3,18 +3,14 @@ from __future__ import annotations
 import re
 
 
-def valid_speech_model(name: str, live=False) -> bool:
+def valid_speech_model(name: str) -> bool:
     if not isinstance(name, str) or not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", name):
         return False
-    if live:
-        return "transcribe-live" in name
-    if any(word in name for word in ("live", "tts", "image", "robotics", "computer-use", "embedding")):
-        return False
-    return "transcribe" in name or any(word in name for word in ("flash", "pro"))
+    return "transcribe-live" in name
 
 
 def language_hints(language):
-    # Hindi dictation commonly includes English names/technical terms. For other
+    # Hindi speech commonly includes English names/technical terms. For other
     # languages let automatic recognition handle code switching, without guessing
     # an unsupported regional locale from a two-letter Whisper code.
     if language == "hi":
@@ -57,18 +53,3 @@ def input_transcripts(message):
         if text:
             result.append((text, final))
     return result
-
-
-def interaction_text(data):
-    if not isinstance(data, dict) or data.get("status") != "completed":
-        raise ValueError("Recognition did not complete. Try a shorter recording.")
-    parts = []
-    for step in data.get("steps", []):
-        if step.get("type") == "model_output":
-            for part in step.get("content", []):
-                if part.get("type") == "text" and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
-    text = " ".join(parts).strip()
-    if len(text) > 8000:
-        raise ValueError("Recognition exceeded its text limit.")
-    return text

@@ -8,8 +8,8 @@ $sourceRoot = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
 $targetRoot = (Resolve-Path -LiteralPath $TargetDirectory).ProviderPath.TrimEnd('\')
 $comparison = [StringComparison]::OrdinalIgnoreCase
 if ($sourceRoot.Equals($targetRoot, $comparison) -or
-    $sourceRoot.StartsWith($targetRoot + '\', $comparison) -or
-    $targetRoot.StartsWith($sourceRoot + '\', $comparison)) {
+    $sourceRoot.StartsWith($targetRoot + [IO.Path]::DirectorySeparatorChar, $comparison) -or
+    $targetRoot.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar, $comparison)) {
     throw 'Extract the update to a separate staging folder outside the existing app folder.'
 }
 foreach ($name in @('main.py','config.py','launcher.pyw','ui_overlay.py','.venv\Scripts\python.exe')) {
@@ -27,8 +27,8 @@ if ($running.Count -gt 0) {
 }
 $manifestPath = Join-Path $sourceRoot 'release-manifest.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-if ($manifest.version -ne '1.5.0' -or @($manifest.files).Count -lt 20) {
-    throw 'This is not a complete Meeting HUD 1.5.0 release.'
+if ($manifest.version -ne '1.6.0' -or @($manifest.files).Count -lt 20) {
+    throw 'This is not a complete Meeting HUD 1.6.0 release.'
 }
 
 function Assert-PlainPath([string]$Root, [string]$Relative) {
@@ -37,7 +37,7 @@ function Assert-PlainPath([string]$Root, [string]$Relative) {
         throw 'The manifest contains an unsafe or reserved path.'
     }
     $full = [IO.Path]::GetFullPath((Join-Path $Root $Relative))
-    if (-not $full.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $full.StartsWith($Root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'A release path escapes the application folder.'
     }
     $cursor = $full
@@ -73,6 +73,29 @@ foreach ($file in $manifest.files) {
     }
     $entries += [PSCustomObject]@{path=$relative; source=$sourcePath; target=$targetPath;
         existed=(Test-Path -LiteralPath $targetPath -PathType Leaf); sha256=[string]$file.sha256}
+}
+
+# Never remove an unrelated file or custom edits. Only retire the unmodified
+# translation sources/tests shipped in 1.5, after the same verified backup.
+$retiredPaths = @('dictation_capture.py','gemini_speech.py','gemini_translation.py',
+    'streaming_translation.py','text_translation.py','tests/test_manual_translation.py',
+    'tests/test_streaming_translation.py')
+foreach ($old in $manifest.retired) {
+    $relative = [string]$old.path
+    if ($relative -notin $retiredPaths -or $seen.ContainsKey($relative)) {
+        throw 'Unexpected retired path in the release manifest.'
+    }
+    $seen[$relative] = $true
+    $targetPath = Assert-PlainPath $targetRoot $relative
+    if (Test-Path -LiteralPath $targetPath -PathType Leaf) {
+        $hash = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash
+        if ($hash -notin $old.hashes) {
+            Write-Warning "Preserved customized or older file: $relative. Review separately."
+            continue
+        }
+        $entries += [PSCustomObject]@{path=$relative; source=$null; target=$targetPath;
+            existed=$true; sha256=$hash}
+    }
 }
 
 $installedManifest = Assert-PlainPath $targetRoot 'release-manifest.json'
@@ -111,13 +134,21 @@ foreach ($base in @($env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE)) {
 if ($settingsRoot -and (Test-Path -LiteralPath $settingsRoot -PathType Container)) {
     Copy-Item -LiteralPath $settingsRoot -Destination (Join-Path $backupRoot 'user-settings') -Recurse
 }
-$record = [PSCustomObject]@{version='1.5.0'; target=$targetRoot; created=(Get-Date).ToString('o');
+$record = [PSCustomObject]@{version='1.6.0'; target=$targetRoot; created=(Get-Date).ToString('o');
     files=@($entries | Select-Object path,existed)}
 $record | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $backupRoot 'update-record.json') -Encoding UTF8
 $written = @()
 try {
     foreach ($entry in $entries) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $entry.target) | Out-Null
+        if ($null -eq $entry.source) {
+            if ((Get-FileHash -LiteralPath $entry.target -Algorithm SHA256).Hash -ne $entry.sha256) {
+                throw "File changed during update: $($entry.path)"
+            }
+            $written += $entry
+            Remove-Item -LiteralPath $entry.target
+            continue
+        }
         $written += $entry
         Copy-Item -LiteralPath $entry.source -Destination $entry.target -Force
         if ((Get-FileHash -LiteralPath $entry.target -Algorithm SHA256).Hash -ne $entry.sha256) {
@@ -126,10 +157,10 @@ try {
     }
     $python = Join-Path $targetRoot '.venv\Scripts\python.exe'
     $version = & $python (Join-Path $targetRoot 'main.py') --version
-    if ($LASTEXITCODE -ne 0 -or ($version -join '').Trim() -ne 'Meeting HUD 1.5.0') {
+    if ($LASTEXITCODE -ne 0 -or ($version -join '').Trim() -ne 'Meeting HUD 1.6.0') {
         throw 'Version check failed after replacement.'
     }
-    Write-Output 'Updated application files to Meeting HUD 1.5.0.'
+    Write-Output 'Updated application files to Meeting HUD 1.6.0.'
     Write-Output "Backup: $backupRoot"
     Write-Output 'The existing Python environment, models, environment files and saved settings remain in place.'
     Write-Output 'Next: follow UPGRADE.md for offline tests and the UI-only smoke check.'

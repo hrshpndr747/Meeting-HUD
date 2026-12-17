@@ -2,8 +2,6 @@
 from dataclasses import replace
 import json
 import os
-from pathlib import Path
-from queue import Queue
 from threading import Event
 import tempfile
 import unittest
@@ -12,16 +10,14 @@ from unittest.mock import patch
 import httpx
 from support import APP
 from config import AppConfig
-from credentials import CredentialError, credential_path, read_key, validate_key, write_key
-from model_catalog import CatalogError, CatalogRequest, CatalogResult, LOCAL_MODELS, fetch_models
-from network_io import request_json
-from pipeline import Mode, PipelineState
+from credentials import CredentialError, credential_path, read_key, write_key
+from model_catalog import CatalogError, CatalogRequest, CatalogResult, fetch_models
+from pipeline import PipelineState
 from preferences import read_preferences, settings_path, write_preferences
 from settings_service import save_settings
 from speech_engine import FatalBackendError, GroqWhisperBackend
 from test_speech import chunk_for
 from test_native_and_ui import FakeGuard
-from text_translation import TextTranslator, TranslationCancelled, TranslationError
 from ui_overlay import Overlay
 from ui_settings import SettingsPanel
 
@@ -85,103 +81,19 @@ class CatalogTests(MockHTTPTest):
             fetch_models(CatalogRequest(1, "gemini", "text", "key"), client)
 
 
-class TranslationProviderTests(MockHTTPTest):
-    def setUp(self):
+class SpeechProviderTests(MockHTTPTest):
+    def test_groq_model_and_opt_in_checked_for_speech(self):
         self.state = PipelineState()
-        self.epoch = self.state.update(ready=True, mode=Mode.TRANSLATION).epoch
-
-    def gemini(self, handler, **kwargs):
-        config = AppConfig(text_translator="gemini", gemini_model="gemini-example-flash",
-                           gemini_api_key="private-key", cloud_enabled=True)
-        def stream_handler(request):
-            response = handler(request)
-            if response.status_code == 200 and response.headers.get("content-type", "").startswith("application/json"):
-                return httpx.Response(200, content=("data: " + response.text + "\n\n").encode(), headers={"content-type": "text/event-stream"})
-            return response
-        client = httpx.AsyncClient(transport=httpx.MockTransport(stream_handler))
-        translator = TextTranslator(replace(config, **kwargs), Event(), self.state, stream_client=client)
-        def cleanup():
-            import asyncio
-            if translator._runner is not None:
-                translator._runner.run(client.aclose())
-            else:
-                asyncio.run(client.aclose())
-            translator.close()
-        self.addCleanup(cleanup)
-        return translator
-
-    def test_gemini_sends_only_exact_source_text_and_ignores_thought_parts(self):
-        requests = []
-        def handler(request):
-            requests.append(request)
-            self.assertEqual(request.url.host, "generativelanguage.googleapis.com")
-            self.assertTrue(request.url.path.endswith(":streamGenerateContent"))
-            self.assertEqual(request.url.params["alt"], "sse")
-            self.assertNotIn("private-key", str(request.url))
-            self.assertEqual(request.headers["x-goog-api-key"], "private-key")
-            body = json.loads(request.read())
-            self.assertEqual(body["contents"], [{"role": "user", "parts": [{"text": "कल तीन बजे, पंद्रह नहीं।"}]}])
-            self.assertNotIn("inlineData", request.read().decode())
-            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [
-                {"text": "Internal reasoning", "thought": True}, {"text": "Tomorrow at three, not fifteen."}]}}]})
-        self.assertEqual(self.gemini(handler).translate("कल तीन बजे, पंद्रह नहीं।", self.epoch), "Tomorrow at three, not fifteen.")
-        self.assertEqual(len(requests), 1)
-
-    def test_cloud_disabled_blocks_generation_even_with_a_key(self):
-        with self.assertRaisesRegex(TranslationError, "disabled"):
-            self.gemini(lambda r: self.fail("Cloud request escaped opt-in"), cloud_enabled=False).translate("hi", self.epoch)
-
-    def test_cancelled_translation_never_contacts_provider(self):
-        translator = self.gemini(lambda r: self.fail("Cancelled request escaped"))
-        self.state.invalidate()
-        with self.assertRaises(TranslationCancelled):
-            translator.translate("cancelled", self.epoch)
-
-    def test_gemini_blocked_truncated_and_malformed_results_are_not_displayed(self):
-        for reason in ("SAFETY", "MAX_TOKENS", "RECITATION"):
-            with self.subTest(reason=reason), self.assertRaises(TranslationError):
-                self.gemini(lambda r: httpx.Response(200, json={"candidates": [{"finishReason": reason,
-                    "content": {"parts": [{"text": "Incomplete"}]}}]})).translate("test", self.epoch)
-        with self.assertRaises(TranslationError):
-            self.gemini(lambda r: httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})).translate("test", self.epoch)
-
-    def test_remote_ollama_alias_is_rejected_before_text_leaves_process(self):
-        requests = []
-        def handler(request):
-            requests.append(request)
-            self.assertEqual(request.url.path, "/api/show")
-            self.assertNotIn("sensitive source", request.read().decode())
-            return httpx.Response(200, json={"remote_host": "https://remote.invalid", "capabilities": ["completion"]})
-        translator = TextTranslator(AppConfig(ollama_model="my-alias:latest"), Event(), self.state, self.client(handler))
-        with self.assertRaisesRegex(TranslationError, "remote host"):
-            translator.translate("sensitive source", self.epoch)
-        self.assertEqual(len(requests), 1)
-
-    def test_embedding_model_cannot_be_selected_as_local_translator(self):
-        translator = TextTranslator(AppConfig(), Event(), self.state,
-            self.client(lambda r: httpx.Response(200, json={"capabilities": ["embedding"]})))
-        with self.assertRaisesRegex(TranslationError, "generate text"):
-            translator.translate("test", self.epoch)
-
-    def test_oversized_response_is_rejected(self):
-        with self.assertRaises(TranslationError):
-            self.gemini(lambda r: httpx.Response(200, content=b"x" * 300000)).translate("test", self.epoch)
-
-    def test_groq_model_is_selected_independently_for_each_speech_stage(self):
-        config = AppConfig(backend="groq", model="whisper-large-v3-turbo", dictation_backend="groq",
-                           dictation_model="whisper-large-v3", groq_api_key="key", cloud_enabled=True)
+        config = AppConfig(backend="groq", model="whisper-large-v3-turbo", groq_api_key="key", cloud_enabled=True)
         requests = []
         client = self.client(lambda r: requests.append(r) or httpx.Response(200, json={"text": "words"}))
         backend = GroqWhisperBackend(config, Event(), self.state, client)
-        backend.recognize(chunk_for(self.state, Mode.TRANSCRIPT))
-        backend.recognize(chunk_for(self.state, Mode.TRANSLATION))
+        backend.recognize(chunk_for(self.state))
         self.assertIn(b"whisper-large-v3-turbo", requests[0].read())
-        self.assertNotIn(b"whisper-large-v3-turbo", requests[1].read())
-        self.assertIn(b"whisper-large-v3", requests[1].read())
         backend.config = replace(config, cloud_enabled=False)
         with self.assertRaises(FatalBackendError):
-            backend.recognize(chunk_for(self.state, Mode.TRANSCRIPT))
-        self.assertEqual(len(requests), 2)
+            backend.recognize(chunk_for(self.state))
+        self.assertEqual(len(requests), 1)
 
 
 class SettingsTests(unittest.TestCase):
@@ -197,7 +109,7 @@ class SettingsTests(unittest.TestCase):
             write_preferences({"gemini_api_key": "secret"})
         with patch("credentials.read_key", return_value="stored-key"):
             config = AppConfig.from_env()
-        self.assertEqual((config.backend, config.text_translator, config.cloud_enabled), ("local", "ollama", False))
+        self.assertEqual((config.backend, config.chat_provider, config.cloud_enabled), ("local", "ollama", False))
         self.assertNotIn("stored-key", repr(config))
 
     def test_failed_dpapi_read_keeps_local_ui_config_available(self):
@@ -225,7 +137,7 @@ class SettingsTests(unittest.TestCase):
     def test_invalid_model_does_not_save_any_keys(self):
         with patch("settings_service.write_key") as write:
             with self.assertRaises(ValueError):
-                save_settings(AppConfig(), {"preferences": {"dictation_model": "small.en"}, "keys": {"gemini": "secret"}})
+                save_settings(AppConfig(), {"preferences": {"ollama_model": "remote:cloud"}, "keys": {"gemini": "secret"}})
             write.assert_not_called()
 
     def test_credential_save_rolls_back_when_preferences_write_fails(self):
@@ -273,11 +185,11 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(saved[0]["preferences"]["gemini_model"], "gemini-selected")
         self.assertNotIn("key", json.dumps(saved[0]["preferences"]))
 
-    def test_settings_are_children_and_translation_size_is_restored(self):
+    def test_settings_are_children_and_chat_size_is_restored(self):
         window = Overlay(FakeGuard())
         self.addCleanup(window.prepare_shutdown)
         window.show()
-        window.select_mode(Mode.TRANSLATION)
+        window.show_chat(True)
         before = window.size()
         window.toggle_settings()
         APP.processEvents()
@@ -292,13 +204,15 @@ class SettingsTests(unittest.TestCase):
         window.show()
         window.toggle_settings()
         self.assertGreaterEqual(window.height(), 500)
-        window.select_mode(Mode.TRANSLATION)
+        window.show_chat(True)
         APP.processEvents()
-        self.assertEqual(window.height(), 116)
+        self.assertTrue(window.chat.isVisible())
+        self.assertLess(window.height(), 500)
         window.toggle_settings()
-        window.select_mode(Mode.TRANSLATION)
+        window.show_chat(True)
         self.assertFalse(window._settings_open)
-        self.assertEqual(window.height(), 116)
+        self.assertTrue(window.chat.isVisible())
+        self.assertLess(window.height(), 500)
 
 
 if __name__ == "__main__":

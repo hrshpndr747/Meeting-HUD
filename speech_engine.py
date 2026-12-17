@@ -1,6 +1,5 @@
 """Single-owner QThread inference with local CUDA/CPU and explicit Groq backends."""
 from __future__ import annotations
-from dataclasses import replace
 import gc
 import io
 import logging
@@ -17,8 +16,7 @@ preload_onnx()  # Must precede the first Qt import on Windows.
 from PyQt6.QtCore import QThread, pyqtSignal
 from config import AppConfig
 from cuda_runtime import CudaRuntimeError, WindowsCudaRuntime
-from pipeline import AudioChunk, Mode, PipelineState, RecognizedText, SAMPLE_RATE, SpeechResult, TextRequest, expired
-from text_translation import TextTranslator, TranslationCancelled, TranslationError
+from pipeline import AudioChunk, PipelineState, SAMPLE_RATE, SpeechResult, expired
 
 log = logging.getLogger(__name__)
 
@@ -68,9 +66,9 @@ class LocalWhisperBackend:
             report = self._runtime.prepare()
             log.info("CUDA runtime loaded from %d discovered DLL files.", len(report["loaded_libraries"]))
 
-    def _load_on(self, device: str, model_name: str | None = None) -> None:
+    def _load_on(self, device: str) -> None:
         from faster_whisper import WhisperModel
-        name = model_name or self.config.model
+        name = self.config.model
         self.model = WhisperModel(
             name, device=device,
             compute_type="int8_float16" if device == "cuda" else "int8",
@@ -113,13 +111,11 @@ class LocalWhisperBackend:
         return f"Local {self.config.model} · CPU int8"
 
     def _decode(self, chunk: AudioChunk) -> str:
-        dictating = chunk.mode == Mode.TRANSLATION
         options = dict(
             task="transcribe",
-            language=(self.config.translation_language if dictating else self.config.transcript_language),
-            beam_size=5 if dictating else 1, best_of=5 if dictating else 1, temperature=0.0,
-            condition_on_previous_text=dictating, without_timestamps=True,
-            # Dictation keeps the whole utterance; only non-speech is removed.
+            language=self.config.transcript_language,
+            beam_size=1, best_of=1, temperature=0.0,
+            condition_on_previous_text=False, without_timestamps=True,
             vad_filter=True,
             vad_parameters=dict(min_silence_duration_ms=160, speech_pad_ms=120,
                                 min_speech_duration_ms=100),
@@ -133,12 +129,7 @@ class LocalWhisperBackend:
         return " ".join(segment.text.strip() for segment in segments if segment.text.strip()).strip()
 
     def recognize(self, chunk: AudioChunk) -> str:
-        name = self.config.dictation_model if chunk.mode == Mode.TRANSLATION else self.config.model
         try:
-            if self.model is None or self.loaded_name != name:
-                self.notify(f"Loading {name} for {'dictation' if chunk.mode == Mode.TRANSLATION else 'live captions'}…")
-                self.release_model()
-                self._load_on(self.device, name)
             return self._decode(chunk)
         except (RuntimeError, OSError) as exc:
             if self.device != "cuda":
@@ -148,7 +139,7 @@ class LocalWhisperBackend:
             self.notify("CPU fallback: " + self.fallback_reason)
             self.model = None
             gc.collect()
-            self._load_on("cpu", name)
+            self._load_on("cpu")
             return self._decode(chunk)
 
     def release_model(self) -> None:
@@ -180,12 +171,9 @@ class GroqWhisperBackend:
         if not self.config.cloud_enabled:
             raise FatalBackendError("Cloud services are disabled. Enable them in Settings or choose Local Whisper.")
         if not self.config.groq_api_key:
-            raise FatalBackendError("Add a Groq API key in Settings before using cloud dictation.")
-        dictating = chunk.mode == Mode.TRANSLATION
-        endpoint = "transcriptions"
-        model = self.config.dictation_model if dictating else self.config.model
-        fields = {"model": model, "response_format": "json", "temperature": "0"}
-        language = self.config.translation_language if dictating else self.config.transcript_language
+            raise FatalBackendError("Add a Groq API key in Settings before using cloud captions.")
+        fields = {"model": self.config.model, "response_format": "json", "temperature": "0"}
+        language = self.config.transcript_language
         if language:
             fields["language"] = language
         if self.config.initial_prompt:
@@ -198,7 +186,7 @@ class GroqWhisperBackend:
                 raise Cancelled()
             try:
                 code, data, headers = request_json(self.client, "POST",
-                    f"https://api.groq.com/openai/v1/audio/{endpoint}",
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {self.config.groq_api_key}"},
                     data=fields, files={"file": ("speech.wav", wav, "audio/wav")},
                     cancelled=cancelled, max_seconds=60,
@@ -245,43 +233,14 @@ class SpeechWorker(QThread):
     busy = pyqtSignal(bool)
     status = pyqtSignal(str)
     fault = pyqtSignal(str)
-    translation_partial = pyqtSignal(object)
-    recoverable_error = pyqtSignal(int, str)
-    recognized = pyqtSignal(object)
-    dictation_done = pyqtSignal(int, str)
 
     def __init__(self, config: AppConfig, state: PipelineState, chunks: Queue[AudioChunk],
-                 backend: LocalWhisperBackend | GroqWhisperBackend | None = None, translator=None):
+                 backend: LocalWhisperBackend | GroqWhisperBackend | None = None):
         super().__init__()
         self.setObjectName("speech-inference")
         self.config, self.state, self.chunks = config, state, chunks
         self._stop_event = Event()
         self._backend = backend
-        self._injected = backend is not None
-        self._dictation_backend = None
-        self._translator = translator or TextTranslator(config, self._stop_event, state)
-
-    def _make_backend(self, kind, dictation=False):
-        if kind == "gemini":
-            from gemini_speech import GeminiSpeechBackend
-            return GeminiSpeechBackend(self.config, self._stop_event, self.state, live=not dictation)
-        config = replace(self.config, backend=kind, model=self.config.dictation_model) if dictation else self.config
-        return (LocalWhisperBackend(config, self.status.emit) if kind == "local"
-                else GroqWhisperBackend(config, self._stop_event, self.state))
-
-    def _for_mode(self, mode):
-        if (mode == Mode.TRANSCRIPT or self._injected or
-                self.config.dictation_backend == self.config.backend != "gemini"):
-            return self._backend
-        if self._dictation_backend is None:
-            candidate = self._make_backend(self.config.dictation_backend, dictation=True)
-            try:
-                candidate.load()
-            except Exception:
-                candidate.close()
-                raise
-            self._dictation_backend = candidate
-        return self._dictation_backend
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -293,7 +252,12 @@ class SpeechWorker(QThread):
         try:
             self.status.emit("Loading speech engine…")
             if self._backend is None:
-                self._backend = self._make_backend(self.config.backend)
+                if self.config.backend == "local":
+                    self._backend = LocalWhisperBackend(self.config, self.status.emit)
+                elif self.config.backend == "groq":
+                    self._backend = GroqWhisperBackend(self.config, self._stop_event, self.state)
+                else:
+                    raise FatalBackendError("Gemini live speech needs the streaming worker.")
             self.ready.emit(self._backend.load())
             if self._stop_event.is_set():
                 return
@@ -305,84 +269,40 @@ class SpeechWorker(QThread):
                     continue
                 if not self.state.accepts(job.epoch, job.source):
                     continue
-                manual = job.mode == Mode.TRANSLATION
-                if not manual and expired(job, self.config.max_queue_age_s):
+                if expired(job, self.config.max_queue_age_s):
                     if time.monotonic() - last_stale_notice > 3:
                         self.status.emit("Old queued audio skipped to keep up with the meeting.")
                         last_stale_notice = time.monotonic()
                     continue
                 self.busy.emit(True)
                 started = time.monotonic()
-                notice = ""
                 try:
-                    if isinstance(job, TextRequest):
-                        source_text = job.text
-                    else:
-                        backend = self._for_mode(job.mode)
-                        self.status.emit("Recognizing your complete utterance…" if manual else "Transcribing…")
-                        source_text = backend.recognize(job)
-                        if isinstance(backend, LocalWhisperBackend):
-                            compute = "CUDA int8/float16" if backend.device == "cuda" else "CPU int8"
-                            self.ready.emit(f"Local {backend.loaded_name} · {compute}")
-                        elif manual and isinstance(backend, GroqWhisperBackend):
-                            self.ready.emit(f"Cloud dictation · {backend.config.dictation_model}")
-                    if not self.state.accepts(job.epoch, job.source) or self._stop_event.is_set():
-                        continue
-                    if manual:
-                        if not source_text.strip():
-                            notice = "No speech recognized. Record again or enter text to translate."
-                            continue
-                        self.recognized.emit(RecognizedText(source_text, job.epoch))
-                        if self.config.text_translator == "ollama":
-                            for candidate in (self._backend, self._dictation_backend):
-                                if isinstance(candidate, LocalWhisperBackend):
-                                    candidate.release_model()
-                        self.status.emit("Translating the recognized words into English…")
-                        if isinstance(self._translator, TextTranslator):
-                            from pipeline import TranslationUpdate
-                            text = self._translator.translate(source_text, job.epoch,
-                                on_partial=lambda text: self.translation_partial.emit(TranslationUpdate(text, job.epoch)))
-                        else:
-                            text = self._translator.translate(source_text, job.epoch)
-                    else:
-                        text = source_text
+                    text = self._backend.recognize(job)
                     if not self.state.accepts(job.epoch, job.source) or self._stop_event.is_set():
                         continue
                     failures = 0
-                    if not manual:
-                        previous = history.get(job.source)
-                        if (job.overlaps_previous and previous and previous[0] == job.epoch
-                                and 0 <= job.speech_end - previous[2] <= 3.2):
-                            text = remove_overlap(previous[1], text)
-                        history[job.source] = (job.epoch, text, job.speech_end)
+                    previous = history.get(job.source)
+                    if (job.overlaps_previous and previous and previous[0] == job.epoch
+                            and 0 <= job.speech_end - previous[2] <= 3.2):
+                        text = remove_overlap(previous[1], text)
+                    history[job.source] = (job.epoch, text, job.speech_end)
                     if text:
                         now = time.monotonic()
-                        self.result.emit(SpeechResult(text, job.source, job.mode, job.epoch,
-                            now - started, max(0, now - (job.queued_at if isinstance(job, TextRequest) else job.speech_end)),
-                            0 if isinstance(job, TextRequest) else len(job.audio) / SAMPLE_RATE))
-                    if manual:
-                        notice = "English ready. Correct the recognized words and Translate text again if needed."
-                except (Cancelled, TranslationCancelled):
+                        self.result.emit(SpeechResult(text, job.source, job.epoch,
+                            now - started, max(0, now - job.speech_end), len(job.audio) / SAMPLE_RATE))
+                except Cancelled:
                     continue
                 except Exception as exc:
                     if not self.state.accepts(job.epoch, job.source) or self._stop_event.is_set():
                         continue
-                    if manual:
-                        notice = (str(exc) if isinstance(exc, (TranslationError, FatalBackendError))
-                                  else f"Dictation failed ({type(exc).__name__}). Check Settings and try again.")
-                        self.recoverable_error.emit(job.epoch, notice)
-                        log.warning("Manual dictation/translation failed: %s", type(exc).__name__)
-                    else:
-                        if isinstance(exc, FatalBackendError):
-                            raise
-                        failures += 1
-                        self.status.emit(f"Speech request failed ({type(exc).__name__}); chunk skipped.")
-                        if failures >= 3:
-                            raise FatalBackendError("Three consecutive live speech failures. Check diagnostics and restart.") from None
+                    if isinstance(exc, FatalBackendError):
+                        raise
+                    failures += 1
+                    self.status.emit(f"Speech request failed ({type(exc).__name__}), chunk skipped.")
+                    if failures >= 3:
+                        raise FatalBackendError("Three consecutive live speech failures. Check diagnostics and restart.") from None
                 finally:
                     self.busy.emit(False)
-                    if manual:
-                        self.dictation_done.emit(job.epoch, notice)
         except Exception as exc:
             self.state.update(ready=False)
             if not self._stop_event.is_set():
@@ -392,9 +312,8 @@ class SpeechWorker(QThread):
                 log.error("Speech worker stopped: %s", type(exc).__name__)
         finally:
             self.busy.emit(False)
-            for component in (self._backend, self._dictation_backend, self._translator):
-                if component is not None:
-                    try:
-                        component.close()
-                    except Exception:
-                        log.warning("Speech component cleanup failed")
+            if self._backend is not None:
+                try:
+                    self._backend.close()
+                except Exception:
+                    log.warning("Speech component cleanup failed")

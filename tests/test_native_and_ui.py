@@ -1,12 +1,11 @@
 import ctypes
 from ctypes import wintypes
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from support import APP, wait_for
+from support import APP
 from PyQt6.QtCore import Qt
-from pipeline import Mode, Source, SpeechResult
+from pipeline import Source, SpeechResult
 from stealth_win32 import CaptureGuard, HOTKEY_ID, ProtectionError, WDA_EXCLUDEFROMCAPTURE
 from ui_overlay import Overlay
 
@@ -116,11 +115,12 @@ class OverlayTests(unittest.TestCase):
         self.window.show()
         APP.processEvents()
 
-    def result(self, text, mode=Mode.TRANSCRIPT):
-        return SpeechResult(text, Source.MIC, mode, 1, 0.1, 0.4, 1)
+    def result(self, text):
+        return SpeechResult(text, Source.MIC, 1, 0.1, 0.4, 1)
 
     def test_layout_native_flags_and_protection_before_display(self):
-        self.assertEqual((self.window.width(), self.window.height()), (600, 116))
+        self.assertEqual(self.window.width(), 600)
+        self.assertGreaterEqual(self.window.height(), 116)
         self.assertEqual(self.window.minimumSize().width(), 520)
         flags = self.window.windowFlags()
         self.assertTrue(flags & Qt.WindowType.FramelessWindowHint)
@@ -130,28 +130,15 @@ class OverlayTests(unittest.TestCase):
         self.assertGreaterEqual(len(self.guard.protected), 2)
         self.assertGreater(self.window.content.height(), 30)
 
-    def test_plain_text_rendering_modes_and_latest_sentence_copy(self):
+    def test_plain_text_rendering_and_capture_continue_during_chat(self):
         self.window.add_result(self.result("<b>literal</b>"))
-        self.assertIn("<b>literal</b>", self.window.content.toPlainText())
-        self.window.select_mode(Mode.TRANSLATION)
-        self.window.add_result(self.result("Old transcript"))
-        self.assertEqual(self.window.content.toPlainText(), "")
-        self.window.add_result(self.result("First sentence. Latest sentence!", Mode.TRANSLATION))
-        self.window.copy_latest()
-        copied = APP.clipboard().text()
-        if copied:
-            self.assertEqual(copied, "First sentence. Latest sentence!")
-        self.assertEqual(self.window.latest_translation, "First sentence. Latest sentence!")
-        sample = "ohh sorry brother I need this starting next month not right now I hope will still have it by next month."
-        self.window.add_result(self.result(sample, Mode.TRANSLATION))
-        self.window.copy_latest()
-        copied = APP.clipboard().text()
-        if copied:
-            self.assertEqual(copied, sample)
-        self.assertEqual(self.window.latest_translation, sample)
-        self.window.select_mode(Mode.TRANSCRIPT)
-        self.assertEqual(self.window.latest_translation, "")
-        self.assertFalse(self.window.copy_button.isEnabled())
+        self.assertIn("<b>literal</b>", self.window.content.accessibleDescription())
+        self.window.show_chat(True)
+        self.window.add_result(self.result("New transcript"))
+        self.assertEqual(self.window.content.accessibleDescription(), "New transcript")
+        self.assertTrue(self.window.chat.isVisible())
+        self.window.show_chat(False)
+        self.assertEqual([c.text for c in self.window.meeting.snapshot()], ["<b>literal</b>", "New transcript"])
 
     def test_failed_affinity_hides_window_and_prevents_hotkey_reshow(self):
         failures = []
@@ -177,12 +164,14 @@ class OverlayTests(unittest.TestCase):
         self.assertFalse(self.window.isVisible())
 
     def test_transcript_history_is_bounded(self):
-        for index in range(230):
+        content = self.window.content
+        for index in range(content.HISTORY + 30):
             self.window.add_result(self.result(f"Sentence {index}."))
         APP.processEvents()
-        self.assertEqual(self.window.content.document().blockCount(), 200)
-        self.assertNotIn("Sentence 0.", self.window.content.toPlainText())
-        self.assertIn("Sentence 229.", self.window.content.toPlainText())
+        self.assertEqual(content.verticalScrollBar().maximum(), content.HISTORY - 1)
+        content.verticalScrollBar().setValue(0)
+        self.assertEqual(content.accessibleDescription(), "Sentence 30.")
+        self.assertEqual(self.window.meeting.snapshot()[0].text, "Sentence 0.")
 
 
 if __name__ == "__main__":

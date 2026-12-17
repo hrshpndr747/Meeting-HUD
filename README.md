@@ -1,61 +1,53 @@
-# Meeting HUD 1.5.0
+# Meeting HUD 1.6.0
 
-A compact Windows desktop overlay for live captions and English translation. This release implements the approved text-focused HUD and Gemini streaming translation workflow.
+Meeting HUD is a compact Windows overlay for live captions and questions about the current meeting. **Ask meeting** replaces English translation. Both your microphone and Windows playback keep transcribing while you ask a question.
 
-## Update an existing installation
+[Install on Windows](SETUP.md) · [Update an existing installation](UPGRADE.md) · [Test the HUD](TESTING-1.6.md)
 
-Read **UPGRADE.md** and use **ANTIGRAVITY-INSTALL-PROMPT.md**. Extract this release separately and let the supplied updater back up and update the existing source installation. Keep its virtual environment, downloaded models, saved settings, encrypted API keys and shortcut. This ZIP is source code, not a standalone EXE.
+## Follow the conversation
 
-After installation, use **ANTIGRAVITY-TEST-PROMPT.md** with **TESTING-1.5.md**. **VALIDATION-1.5.md** states what was actually tested before delivery and what still requires the Windows laptop.
+Hover over the HUD to reveal the controls. The active caption stays centered in the window. If it wraps beyond the available height, the latest complete lines stay visible. Scroll up to read earlier captions without being pulled forward by new words. **Back to live**, scrolling to the end or **Ctrl+1** resumes following.
 
-## Text-focused display
+Drag the caption area to move the window. Use its corner grip to resize. Settings offers 11–22 pt captions and two or three lines at the initial size. The HUD remembers your compact height while chat is open.
 
-The default HUD is 600 × 116 logical pixels with a shared 15 pt Segoe UI caption font. Interim and completed captions use the same renderer and font; speech pauses do not change text size or window height. Live captions are off-white; English is light cyan. Long text advances within the bounded caption area. The default minimum width is 520 pixels to keep revealed controls usable.
+## Ask about the meeting
 
-Controls appear on pointer hover, keyboard use, source review, Settings or an error. Their space is reserved so hover does not shift captions. Drag the caption area to move the HUD; use its corner grip while controls are shown to resize it. Settings includes 11–22 pt text and two/three visible lines. Source text appears only when you choose Review source. Errors stay visible until cleared by a new action; full details are available in Settings and accessibility text.
+Press **Ctrl+2** or select **Ask meeting**. Captions remain visible above chat.
 
-## English translation
+- **Catch up** immediately shows recent words with elapsed timestamps and their audio source. It works without a chat model, key or network connection. Try “What was he saying earlier?” or “अभी क्या कहा?”
+- For a specific point, type a question and press **Enter**. Try “What changed about the Friday deadline?” or “बजट के बारे में क्या तय हुआ?” Matching captions appear while the answer streams. Ask a follow-up or use **Decisions** or **Next steps**.
+- **Stop** or **Escape** cancels a pending answer. Returning to Live transcript lets the answer finish in the background.
+- Choose **New meeting**, then confirm **Clear chat & captions?** to start fresh. This clears both histories and discards outstanding speech and chat results.
 
-When both dictation recognition and English text generation use Gemini and **Translate while recording** is enabled:
+Timestamps indicate when captions arrived relative to starting the HUD or a new meeting. **Meeting** identifies playback and **Mic** identifies microphone input. The app cannot reliably identify individual voices. Interim words may change. Check important details against the source captions.
 
-1. Select English and press Record. The app connects to Gemini live recognition before opening the microphone.
-2. Wait for Listening, then speak. Stable phrases are translated while recording continues; user-visible English streams into the HUD. Drafts may change when later words clarify the source.
-3. Press Stop to flush the audio tail, finalize recognition and complete the remaining English. Copy becomes available when the translation completes.
-4. Use Review source to inspect/edit recognition and Translate text to retry. A timeout or truncated stream retains source and any partial English, shows an error, and does not mark the draft complete.
+## Choose a chat model
 
-Default streaming speech model: `gemini-3.5-transcribe-live`. The selected Gemini text model remains your existing choice. Account access must be verified on the laptop. Model-specific thinking controls request the lowest supported setting for known families; unrecognized models retain their default. Disable the fast-thinking option to compare quality/latency against defaults.
+Chat defaults to **Local Ollama** even if a previous release used a cloud translator. Install [Ollama for Windows](https://ollama.com/download/windows), start it and run `ollama pull qwen3:4b-instruct` if that model is missing. Choose a different installed model in **Settings → Meeting chat**. If the model is unavailable, chat shows the error and any matching text. Live captions and Catch up still work.
 
-Cloud access remains explicit, with saved keys encrypted for the Windows account. Local/Groq stages or streaming disabled retain the existing record-then-translate workflow. Gemini text generation also streams in that workflow and for edited source text. No automatic provider switch is introduced. The original live-caption route remains separate.
+For cloud chat, select Groq or Gemini under **Meeting chat**, supply the provider key, load a compatible text model and explicitly enable cloud services. Saving restarts the HUD and clears the session. Configure this before your meeting. Speech and chat providers are independent.
 
-Streaming removes avoidable waiting before the first English words; it does not promise instant complete sentences. Network, provider load, model/account access, speech ambiguity and source corrections affect observed speed and accuracy. Phrase updates may use more requests/tokens than one full-recording translation.
+Responses start streaming as soon as the provider returns text. A small warm model or fast cloud endpoint can help. The first local question may wait for the model to load. A one- or two-second answer depends on hardware, context length, provider and network. See [timing checks](TESTING-1.6.md).
 
-## Launch and controls
+## Controls
 
-Use your existing shortcut or `Launch_HUD.vbs` after updating. `launcher.pyw` supervises restarts. `--paused` starts with capture paused. `main.py --smoke-ui` opens only the UI for installation checks; it starts no capture, network or model workers.
-
-| Action | Shortcut / control |
+| Action | Control |
 | --- | --- |
-| Live captions | Ctrl+1 / Live |
-| English mode | Ctrl+2 / English |
-| Record or Stop | Ctrl+R / Record or Stop |
-| Cancel current English work | Escape / Cancel |
-| Review/edit source | Ctrl+E / Review source |
-| Settings | Ctrl+, / settings icon |
-| Hide/restore globally | Ctrl+Shift+H / tray icon |
+| Compact view and resume following | Ctrl+1 or Live transcript |
+| Open chat and focus the question | Ctrl+2 or Ask meeting |
+| Submit a question | Enter or Ask |
+| Stop an answer | Escape or Stop |
+| Pause or resume both audio sources | Pause or play icon |
+| Open or close Settings | Ctrl+, or gear icon |
+| Hide or restore globally | Ctrl+Shift+H or tray icon |
 
-The local shortcuts require the HUD to have keyboard focus. Microphone capture in English mode requires Record. Opening Settings, cancelling or switching mode invalidates old work. Minimize stops an active recording; normal live-caption visibility behavior remains unchanged.
+Keyboard commands other than the global shortcut require focus on the HUD. Hiding the window leaves capture running. Opening Settings pauses it and cancels a pending answer. Closing Settings restores the previous pause state.
 
-## Diagnostics and development
+## Privacy and limits
 
-```powershell
-.\.venv\Scripts\python.exe main.py --version
-.\.venv\Scripts\python.exe -m pip check
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe main.py --diagnose --report logs\diagnostics.json
-```
+- Captions and chat stay in memory until cleared or the app exits. Scrollback keeps 500 completed captions. Questions can search up to 15,000 completed captions or one million characters, whichever fills first, plus current interim text. Catch up shows up to 16 snippets from the 30 seconds ending at the latest caption.
+- Chat selects recent passages, keyword matches, nearby lines and a sample across the meeting. Long meetings, paraphrases and recognition errors can leave out context. Ask about a specific name or phrase to narrow the search.
+- Cloud speech sends audio. Cloud chat sends the question, selected excerpts and up to two recent chat turns when you ask. Catch up runs locally. The HUD never automatically switches to a paid provider. Provider policies and charges apply. Use only with appropriate permission.
+- The HUD saves keys using Windows account encryption. It does not write captions or chat to its logs. The window uses Windows capture exclusion. Verify this with your actual sharing software before relying on it.
 
-The original dependency lock targets Windows x64/Python 3.11 and is unchanged. Original first-time setup instructions remain in `SETUP.md`; prefer the update guide for an existing installation. Do not add `--check-model` to a no-network installation check because it may load/download local models.
-
-For the later real test phase, `run_latency.bat` enables bounded metadata-only timing logs. `summarize_latency.py --logs logs --out logs\latency-summary.json` reports request timing quantiles and event counts. It does not infer semantic accuracy or exact physical audio-to-screen latency. See the test guide for interpretation.
-
-Capture exclusion remains implemented with the original protected-parent-window approach, including inline settings and no native tooltips. Native Windows protection and driver behavior must be verified on the target laptop.
+Launch via the existing shortcut or `Launch_HUD.vbs`. Use `--paused` to start paused or `main.py --smoke-ui` for a UI check without starting workers. The source targets Windows x64, Python 3.11 and the existing dependency lock.

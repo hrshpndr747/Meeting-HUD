@@ -11,18 +11,17 @@ from config import APP_VERSION, AppConfig
 def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
     import signal
     import time
-    from queue import Full, Queue
+    from queue import Queue
     from PyQt6.QtCore import QObject, QTimer, pyqtSlot
     from PyQt6.QtWidgets import QApplication
     from audio_capture import AudioCaptureWorker
-    from dictation_capture import DictationCaptureWorker
-    from pipeline import Mode, PipelineState, Source, TextRequest, drain
+    from chat_worker import ChatWorker
+    from pipeline import PipelineState, Source, drain
     from speech_engine import SpeechWorker
     from model_catalog import CatalogWorker
     from stealth_win32 import ProtectionError
     from ui_overlay import Overlay
     from gemini_live import GeminiLiveWorker, LiveAudioBus
-    from streaming_translation import DictationStreamBus, StreamingTranslationWorker
     from latency_metrics import metric
     from microphones import MicWorker
     from instance_ipc import InstanceError, RestoreListener
@@ -35,10 +34,9 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
     state = PipelineState()
     if start_paused or smoke_ui:
         state.update(paused=True)
-    metric("application_start", streaming=config.use_streaming_translation)
+    metric("application_start")
     chunks = Queue(maxsize=config.queue_size)
     live_bus = LiveAudioBus()
-    stream_bus = DictationStreamBus()
     restore_listener = RestoreListener(Path(__file__).resolve().parent)
     try:
         window = Overlay(config=config)
@@ -51,60 +49,50 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
     class Controller(QObject):
         def __init__(self):
             super().__init__()
-            self.closing = self.failed = self.processing = False
+            self.closing = self.failed = False
             self.exit_code = 0
             self.engine_name = "Loading speech engine"
             self.connected = {source: False for source in Source}
             self.notice_until = 0.0
             self.metrics = ""
-            self.manual_pending = False
-            self.manual_completed_epoch = -1
             self.paused_before_settings = False
             self.capture = AudioCaptureWorker(config, state, chunks, live_bus)
-            self.dictation = DictationCaptureWorker(config, state, chunks, stream_bus if config.use_streaming_translation else None)
-            self.speech = SpeechWorker(config, state, chunks)
             self.catalog = CatalogWorker()
             self.mic_check = MicWorker()
-            self.live_speech = GeminiLiveWorker(config, state, live_bus)
-            self.streaming = StreamingTranslationWorker(config, state, stream_bus)
-            self.workers = (self.streaming, self.capture, self.dictation, self.speech, self.catalog, self.mic_check, self.live_speech)
-            self.streaming.recognized.connect(self.recognized)
-            self.streaming.partial.connect(self.translation_partial)
-            self.streaming.completed.connect(self.dictation_done)
-            self.streaming.error.connect(self.recoverable_error)
-            self.streaming.status.connect(self.notice)
-            self.speech.translation_partial.connect(self.translation_partial)
-            self.speech.recoverable_error.connect(self.recoverable_error)
+            self.chat = ChatWorker(config)
             self.live_connected = {source: False for source in Source}
+            if config.backend == "gemini":
+                self.speech = GeminiLiveWorker(config, state, live_bus)
+                self.speech.partial.connect(self.partial)
+                self.speech.connection.connect(self.live_connection)
+            else:
+                self.speech = SpeechWorker(config, state, chunks)
+            self.workers = (self.capture, self.speech, self.chat, self.catalog, self.mic_check)
+            if smoke_ui:
+                window.chat.asked.connect(lambda q: window.chat.complete(q.token, "", "Chat is off during the UI check."))
+            else:
+                window.chat.asked.connect(self.chat.submit)
+                window.chat.cancelled.connect(self.chat.cancel)
+                self.chat.partial.connect(window.chat.partial)
+                self.chat.finished_answer.connect(window.chat.complete)
+            window.reset_requested.connect(self.new_meeting)
             window.settings_editor.microphone_request.connect(self.mic_check.submit)
             window.settings_editor.microphone_cancel.connect(self.mic_check.cancel)
             self.mic_check.devices.connect(window.settings_editor.apply_microphones)
             self.mic_check.level.connect(window.settings_editor.mic_level)
             self.mic_check.completed.connect(window.settings_editor.mic_completed)
-            self.live_speech.result.connect(self.result)
-            self.live_speech.partial.connect(self.partial)
-            self.live_speech.connection.connect(self.live_connection)
-            window.mode_changed.connect(self.change_mode)
             window.pause_requested.connect(self.toggle_pause)
             window.shutdown_requested.connect(self.shutdown)
             window.protection_failed.connect(self.protection_failure)
-            window.record_requested.connect(self.record)
-            window.cancel_requested.connect(self.cancel_manual)
-            window.translate_text_requested.connect(self.translate_text)
             window.settings_saved.connect(self.save_settings)
             window.settings_opened.connect(self.settings_opened)
             window.discover_models.connect(self.catalog.submit)
             self.catalog.discovered.connect(window.settings_editor.apply_catalog)
             window.local_hidden.connect(self.hidden)
-            self.dictation.finished_recording.connect(self.recording_finished)
-            self.dictation.level.connect(self.level)
             self.capture.source_state.connect(self.source_state)
             self.speech.ready.connect(self.engine_ready)
-            self.speech.busy.connect(self.busy)
             self.speech.result.connect(self.result)
-            self.speech.recognized.connect(self.recognized)
-            self.speech.dictation_done.connect(self.dictation_done)
-            for worker in (self.capture, self.speech, self.live_speech):
+            for worker in (self.capture, self.speech):
                 worker.status.connect(self.notice)
                 worker.fault.connect(self.fault)
             self.timer = QTimer(self)
@@ -112,17 +100,13 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
             self.timer.timeout.connect(self.tick)
             self.timer.start()
 
-        @pyqtSlot(object)
-        def change_mode(self, mode):
-            self.mic_check.cancel()
-            window.clear_partials()
-            state.update(mode=mode, paused=False)
+        @pyqtSlot()
+        def new_meeting(self):
+            # Fence off queued results and pre-reset audio without changing pause state.
+            state.invalidate()
             drain(chunks)
-            self.manual_pending = False
-            self.connected = {source: False for source in Source}
             self.metrics = ""
-            self.notice("Microphone off · press Record to begin" if mode == Mode.TRANSLATION
-                        else "Listening to meeting output and microphone")
+            self.notice("New meeting started")
 
         @pyqtSlot(bool)
         def settings_opened(self, opened):
@@ -136,108 +120,11 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
             else:
                 state.update(paused=self.paused_before_settings)
             drain(chunks)
-            self.manual_pending = False
-
-        @pyqtSlot()
-        def record(self):
-            snapshot = state.snapshot()
-            if self.failed or self.closing or snapshot.mode != Mode.TRANSLATION:
-                return
-            if snapshot.recording:
-                state.finish_recording(snapshot.epoch)
-                self.manual_pending = True
-                self.notice("Finishing your recording…")
-            elif snapshot.ready and not self.manual_pending and not self.processing:
-                if config.dictation_backend in ("groq", "gemini") and (not getattr(config, config.dictation_backend + "_api_key") or not config.cloud_enabled):
-                    self.notice("Cloud mode requires a key. Choose Local models in Settings for free processing.")
-                    return
-                drain(chunks)
-                try:
-                    snapshot = state.begin_recording()
-                except ValueError:
-                    self.notice("Speech engine state changed. Wait until it is ready and try again.")
-                    return
-                window.clear_error()
-                window.clear_translation()
-                if config.use_streaming_translation:
-                    stream_bus.begin(snapshot.epoch)
-                    self.manual_pending = True
-                self.dictation.request_start()
-                self.notice("Connecting… microphone off until ready" if config.use_streaming_translation else
-                            "Recording · pauses are kept · press Stop when done")
-            self.tick()
-
-        @pyqtSlot()
-        def cancel_manual(self):
-            if state.snapshot().mode == Mode.TRANSLATION:
-                state.invalidate()
-                window.clear_error()
-                drain(chunks)
-                self.manual_pending = False
-                self.notice("Cancelled · microphone off")
-                self.tick()
 
         @pyqtSlot()
         def hidden(self):
             self.mic_check.cancel()
             window.settings_editor.cancel_microphone()
-            if state.snapshot().recording:
-                self.cancel_manual()
-
-        @pyqtSlot(int, bool, str)
-        def recording_finished(self, epoch, submitted, message):
-            if state.snapshot().epoch == epoch and epoch != self.manual_completed_epoch:
-                self.manual_pending = submitted
-                self.notice(message)
-                self.tick()
-
-        @pyqtSlot(int, float)
-        def level(self, epoch, value):
-            if state.snapshot().epoch == epoch:
-                window.waveform.add_level(value)
-
-        @pyqtSlot(object)
-        def recognized(self, item):
-            if state.accepts(item.epoch, Source.MIC):
-                window.set_recognized(item.text)
-
-        @pyqtSlot(object)
-        def translation_partial(self, item):
-            if not self.closing and state.accepts(item.epoch, Source.MIC):
-                window.set_translation_partial(item)
-                metric("translation_ui_updated", epoch=item.epoch, final=item.final, characters=len(item.text))
-
-        @pyqtSlot(int, str)
-        def recoverable_error(self, epoch, message):
-            if not self.closing and state.accepts(epoch, Source.MIC):
-                window.set_error(message)
-
-        @pyqtSlot(int, str)
-        def dictation_done(self, epoch, message):
-            if state.snapshot().epoch == epoch:
-                self.manual_completed_epoch = epoch
-                self.manual_pending = False
-                self.notice(message or "Ready for a new recording.")
-                self.tick()
-
-        @pyqtSlot(str)
-        def translate_text(self, text):
-            if self.failed or self.closing or self.manual_pending or self.processing:
-                return
-            if not text.strip() or len(text) > 8000:
-                self.notice("Enter between 1 and 8,000 characters to translate.")
-                return
-            snapshot = state.invalidate()
-            window.clear_error()
-            window.clear_translation()
-            drain(chunks)
-            try:
-                chunks.put_nowait(TextRequest(text.strip(), snapshot.epoch, time.monotonic()))
-            except Full:
-                self.notice("Speech queue is busy. Retry Translate text after processing finishes.")
-                return
-            self.manual_pending = True
-            self.tick()
 
         @pyqtSlot(object)
         def save_settings(self, data):
@@ -283,10 +170,6 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
             self.engine_name = description
             self.notice(description)
 
-        @pyqtSlot(bool)
-        def busy(self, active):
-            self.processing = active
-
         @pyqtSlot(str)
         def notice(self, text):
             if not self.closing and not self.failed:
@@ -297,7 +180,7 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
         def result(self, result):
             if not self.closing and state.accepts(result.epoch, result.source):
                 window.add_result(result)
-                self.metrics = ("Gemini streaming" if config.backend == "gemini" and result.mode == Mode.TRANSCRIPT else
+                self.metrics = ("Gemini streaming" if config.backend == "gemini" else
                                 f"{result.end_to_text_s:.1f}s end→text · {result.inference_s:.2f}s inference")
 
         @pyqtSlot(str)
@@ -311,10 +194,7 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
             window.set_error(message)
             window.pause_button.setEnabled(False)
             self.capture.request_stop()
-            self.dictation.request_stop()
             self.speech.request_stop()
-            self.live_speech.request_stop()
-            self.streaming.request_stop()
             self.mic_check.cancel()
             logging.error("%s", message)
 
@@ -353,26 +233,15 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
                     pass
                 self.notice("Shortcut restore unavailable. Use the tray icon or Ctrl+Shift+H.")
             snapshot = state.snapshot()
-            working = self.processing or self.manual_pending
-            window.set_record_state(snapshot.recording, working, snapshot.ready and not self.failed)
-            required = (Source.MIC,) if snapshot.mode == Mode.TRANSLATION else tuple(Source)
-            session = stream_bus.current() if config.use_streaming_translation else None
-            connecting = bool(snapshot.recording and session and session.epoch == snapshot.epoch
-                              and not session.capturing.is_set())
             status = ("ERROR" if self.failed else "PAUSED" if snapshot.paused else
-                      "LOAD" if not snapshot.ready else "LINK" if connecting else "REC" if snapshot.recording else "WORK" if working else
-                      "IDLE" if snapshot.mode == Mode.TRANSLATION else
-                      "AUDIO" if not all(self.connected[s] for s in required) else
-                      "LINK" if config.backend == "gemini" and not all(self.live_connected[s] for s in required) else "LIVE")
+                      "LOAD" if not snapshot.ready else
+                      "AUDIO" if not all(self.connected.values()) else
+                      "LINK" if config.backend == "gemini" and not all(self.live_connected.values()) else "LIVE")
             window.set_status(status, snapshot.paused)
-            if not self.failed and snapshot.mode == Mode.TRANSLATION and snapshot.recording:
-                window.set_notice("Connecting… microphone off" if connecting else "Listening…")
-            elif not self.failed and snapshot.mode == Mode.TRANSLATION and working and time.monotonic() >= self.notice_until:
-                window.set_notice("Translating…")
-            elif not self.failed and time.monotonic() >= self.notice_until:
-                sources = " · ".join(f"{s.value} {'on' if self.connected[s] else 'off'}" for s in required)
-                route = f"{config.dictation_backend} speech → {config.text_translator} English · microphone off"
-                window.set_notice((route if snapshot.mode == Mode.TRANSLATION and not snapshot.recording and not working else self.engine_name) + " · " + (self.metrics or sources))
+            if not self.failed and time.monotonic() >= self.notice_until:
+                sources = " · ".join(f"{s.value} {'on' if self.connected[s] else 'off'}" for s in Source)
+                window.set_notice(self.engine_name + " · " + (self.metrics or sources))
+                self.notice_until = time.monotonic() + 1
 
     controller = Controller()
     if config.credential_notice:
@@ -400,7 +269,7 @@ def launch(config: AppConfig, start_paused=False, smoke_ui=False) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Windows meeting transcription / English translation HUD")
+    parser = argparse.ArgumentParser(description="Windows live captions and meeting chat HUD")
     parser.add_argument("--version", action="version", version=f"Meeting HUD {APP_VERSION}")
     parser.add_argument("--diagnose", action="store_true", help="Print a JSON setup report without recording audio")
     parser.add_argument("--report", metavar="PATH", help="Also save the --diagnose JSON report to this file")

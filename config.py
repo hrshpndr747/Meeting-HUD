@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from preferences import read_preferences
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 
 def language(value: str) -> str | None:
@@ -24,7 +24,6 @@ class AppConfig:
     backend: str = "local"
     model: str = "small"
     device: str = "auto"
-    translation_language: str | None = "hi"
     transcript_language: str | None = None
     cpu_threads: int = 6
     min_chunk_s: float = 0.8
@@ -41,60 +40,41 @@ class AppConfig:
     gemini_api_key: str = field(default="", repr=False)
     credential_notice: str = field(default="", repr=False)
     cloud_enabled: bool = False
-    dictation_backend: str = "local"
-    dictation_model: str = "large-v3"
-    text_translator: str = "ollama"
+    chat_provider: str = "ollama"
     text_model: str = "llama-3.3-70b-versatile"
     ollama_model: str = "qwen3:4b-instruct"
     gemini_model: str = ""
-    max_record_s: float = 60.0
     microphone: str = ""
     noise_suppression: bool = False
 
-    translation_streaming: bool = True
-    translation_fast: bool = True
-    dictation_live_model: str = "gemini-3.5-transcribe-live"
     caption_font_pt: int = 15
     caption_lines: int = 2
-
-    @property
-    def use_streaming_translation(self):
-        return self.translation_streaming and self.dictation_backend == "gemini" and self.text_translator == "gemini"
 
     def __post_init__(self) -> None:
         if not 11 <= self.caption_font_pt <= 22 or self.caption_lines not in (2, 3):
             raise ValueError("Caption size must be 11–22 pt, with two or three lines.")
-        from gemini_protocol import valid_speech_model
-        if not valid_speech_model(self.dictation_live_model, live=True):
-            raise ValueError("Choose a Gemini transcribe-live model for streaming translation.")
         if self.backend not in ("local", "groq", "gemini"):
             raise ValueError("HUD_BACKEND must be local, groq or gemini.")
-        if self.dictation_backend not in ("local", "groq", "gemini") or self.text_translator not in ("groq", "ollama", "gemini"):
-            raise ValueError("Choose local/Groq/Gemini speech and Ollama/Groq/Gemini text translation.")
+        if self.chat_provider not in ("groq", "ollama", "gemini"):
+            raise ValueError("Choose Ollama, Groq or Gemini for meeting chat.")
         if len(self.microphone) > 512 or any(ord(c) < 32 for c in self.microphone):
             raise ValueError("Invalid microphone identity. Select a microphone in Settings.")
         from gemini_protocol import valid_speech_model
-        if self.backend == "gemini" and not valid_speech_model(self.model, live=True):
+        if self.backend == "gemini" and not valid_speech_model(self.model):
             raise ValueError("Select a Gemini transcribe-live model for continuous live captions.")
-        if self.dictation_backend == "gemini" and not valid_speech_model(self.dictation_model):
-            raise ValueError("Select a Gemini Transcribe or audio-capable Flash/Pro model for recognition.")
-        if not 5 <= self.max_record_s <= 120:
-            raise ValueError("HUD_MAX_RECORD_SECONDS must be between 5 and 120.")
-        if not self.model or not self.dictation_model or not self.text_model or not self.ollama_model:
+        if not self.model or not self.text_model or not self.ollama_model:
             raise ValueError("Model names cannot be empty.")
-        if self.dictation_backend == "local" and ("distil" in self.dictation_model.lower() or self.dictation_model.endswith(".en")):
-            raise ValueError("Choose a multilingual dictation model such as medium, large-v2 or large-v3.")
         if self.device not in ("auto", "cuda", "cpu"):
             raise ValueError("HUD_DEVICE must be auto, cuda, or cpu (cuda still falls back).")
-        for name in (self.model, self.dictation_model, self.text_model, self.ollama_model, self.gemini_model):
+        for name in (self.model, self.text_model, self.ollama_model, self.gemini_model):
             if len(name) > 240 or any(ord(c) < 32 for c in name):
                 raise ValueError("Invalid model identifier.")
-        for provider, name in ((self.backend, self.model), (self.dictation_backend, self.dictation_model)):
-            if provider == "groq" and not name.startswith("whisper-"):
-                raise ValueError("Select a Groq Whisper speech model for recognition.")
+        if self.backend == "groq" and not self.model.startswith("whisper-"):
+            raise ValueError("Select a Groq Whisper speech model for recognition.")
         if self.gemini_model and not re.fullmatch(r"[A-Za-z0-9._-]+", self.gemini_model):
             raise ValueError("Use the Gemini model ID without a URL or models/ prefix.")
-        if ":" not in self.ollama_model or self.ollama_model.endswith(":cloud") or "-cloud" in self.ollama_model:
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9._-]+", self.ollama_model)
+                or self.ollama_model.lower().endswith(":cloud") or "-cloud" in self.ollama_model.lower()):
             raise ValueError("Choose an explicit local Ollama model:tag; cloud models are not allowed in local mode.")
         if not 1 <= self.cpu_threads <= 64:
             raise ValueError("HUD_CPU_THREADS must be between 1 and 64.")
@@ -137,7 +117,6 @@ class AppConfig:
             backend=os.getenv("HUD_BACKEND", saved.get("backend", "local")).lower(),
             model=os.getenv("HUD_MODEL", saved.get("model", "small")),
             device=os.getenv("HUD_DEVICE", saved.get("device", "auto")).lower(),
-            translation_language=language(os.getenv("HUD_TRANSLATION_LANGUAGE", saved.get("translation_language", "hi"))),
             transcript_language=language(os.getenv("HUD_TRANSCRIPT_LANGUAGE", saved.get("transcript_language", "auto"))),
             cpu_threads=int(os.getenv("HUD_CPU_THREADS", "6")),
             min_chunk_s=float(os.getenv("HUD_MIN_CHUNK_MS", "800")) / 1000,
@@ -150,17 +129,12 @@ class AppConfig:
             initial_prompt=os.getenv("HUD_INITIAL_PROMPT", saved.get("initial_prompt", "")),
             groq_api_key=keys["groq"], gemini_api_key=keys["gemini"], credential_notice=" ".join(notices),
             cloud_enabled=os.getenv("HUD_CLOUD_ENABLED", saved.get("cloud_enabled", "0")) == "1",
-            dictation_backend=os.getenv("HUD_DICTATION_BACKEND", saved.get("dictation_backend", "local")),
-            dictation_model=os.getenv("HUD_DICTATION_MODEL", saved.get("dictation_model", "large-v3")),
-            text_translator=os.getenv("HUD_TEXT_TRANSLATOR", saved.get("text_translator", "ollama")),
+            # Legacy text providers were selected for translating dictation, not sharing meetings.
+            chat_provider=os.getenv("HUD_CHAT_PROVIDER", saved.get("chat_provider", "ollama")).lower(),
             text_model=os.getenv("HUD_TEXT_MODEL", saved.get("text_model", "llama-3.3-70b-versatile")),
             gemini_model=os.getenv("HUD_GEMINI_MODEL", saved.get("gemini_model", "")),
             ollama_model=os.getenv("HUD_OLLAMA_MODEL", saved.get("ollama_model", "qwen3:4b-instruct")),
-            max_record_s=float(os.getenv("HUD_MAX_RECORD_SECONDS", "60")),
             microphone=os.getenv("HUD_MICROPHONE", saved.get("microphone", "")),
-            translation_streaming=os.getenv("HUD_TRANSLATION_STREAMING", saved.get("translation_streaming", "1")) == "1",
-            translation_fast=os.getenv("HUD_TRANSLATION_FAST", saved.get("translation_fast", "1")) == "1",
-            dictation_live_model=os.getenv("HUD_DICTATION_LIVE_MODEL", saved.get("dictation_live_model", "gemini-3.5-transcribe-live")),
             caption_font_pt=int(os.getenv("HUD_CAPTION_FONT_PT", saved.get("caption_font_pt", "15"))),
             caption_lines=int(os.getenv("HUD_CAPTION_LINES", saved.get("caption_lines", "2"))),
             noise_suppression=os.getenv("HUD_NOISE_SUPPRESSION", saved.get("noise_suppression", "0")) == "1",

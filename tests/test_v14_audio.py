@@ -8,37 +8,30 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
-from threading import Event
 import time
 import unittest
 from unittest.mock import patch
-import wave
 import zipfile
 import tempfile
 import httpx
 import numpy as np
 
-from support import APP
+import support  # noqa: F401  Initialize Qt after ONNX on Windows.
 from config import AppConfig
 from gemini_live import ContinuousProcessor, GeminiLiveWorker, LiveAudioBus, LiveFailure, LiveFrame, LivePartial
-from gemini_protocol import input_transcripts, interaction_text
-from gemini_speech import GeminiSpeechBackend
 from microphones import MIC_LEASE, MicRequest, MicWorker, MicrophoneError, resolve_microphone
 from model_catalog import CatalogRequest, fetch_models
 from network_io import provider_error, request_json
 from noise_suppression import DenoisingResampler, NoiseError, RNNoiseFrames
-from pipeline import Mode, PipelineState, Source
+from pipeline import PipelineState, Source
 from preferences import settings_path
-from speech_engine import Cancelled, FatalBackendError, SpeechWorker
 from test_native_and_ui import FakeGuard
-from test_speech import chunk_for
 from ui_overlay import Overlay
 from ui_settings import SettingsPanel
 
 
 def gemini_config(**kwargs):
     return replace(AppConfig(backend="gemini", model="gemini-3.5-transcribe-live",
-                            dictation_backend="gemini", dictation_model="gemini-3.5-transcribe",
                             gemini_api_key="test-secret", cloud_enabled=True), **kwargs)
 
 
@@ -48,14 +41,12 @@ class SpeechAndSettingsTests(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
-    def test_gemini_available_in_both_speech_selectors_and_models_are_independent(self):
+    def test_gemini_speech_and_chat_models_are_independent(self):
         panel = SettingsPanel(AppConfig())
         self.addCleanup(panel.deleteLater)
-        for stage, model in (("live", "gemini-3.5-transcribe-live"), ("dictation", "gemini-3.5-transcribe")):
-            panel.select_stage(stage)
-            self.assertFalse(panel.provider_buttons["gemini"].isHidden())
-            panel.select_provider("gemini")
-            self.assertEqual(panel.model_edit.text(), model)
+        self.assertEqual(set(panel.stage_buttons), {"live", "text"})
+        panel.select_provider("gemini")
+        self.assertEqual(panel.model_edit.text(), "gemini-3.5-transcribe-live")
         panel.select_stage("text")
         self.assertEqual(panel.providers["text"], "ollama")
         self.assertFalse(panel.cloud.isChecked())
@@ -64,8 +55,6 @@ class SpeechAndSettingsTests(unittest.TestCase):
         for name in ("gemini-2.5-flash", "gemini-native-audio-live", "../../secret", "gemini-3.5-transcribe"):
             with self.assertRaises(ValueError):
                 gemini_config(model=name)
-        with self.assertRaises(ValueError):
-            gemini_config(dictation_model="gemini-3.5-transcribe-live")
 
     def test_gemini_catalog_is_stage_specific_without_blanket_25_ban(self):
         rows = [{"name": "models/" + name, "supportedGenerationMethods": methods} for name, methods in (
@@ -74,73 +63,7 @@ class SpeechAndSettingsTests(unittest.TestCase):
             ("gemini-3.5-flash-tts", ["generateContent"]), ("gemini-live-agent", ["bidiGenerateContent"]))]
         client = self.client(lambda r: httpx.Response(200, json={"models": rows}))
         self.assertEqual(fetch_models(CatalogRequest(1, "gemini", "live", "key"), client), ("gemini-3.5-transcribe-live",))
-        self.assertEqual(fetch_models(CatalogRequest(2, "gemini", "dictation", "key"), client),
-                         ("gemini-2.5-flash", "gemini-3.5-transcribe"))
         self.assertEqual(fetch_models(CatalogRequest(3, "gemini", "text", "key"), client), ("gemini-2.5-flash",))
-
-    def test_complete_utterance_wav_inline_no_storage_and_hinglish_hints(self):
-        state = PipelineState()
-        source = "कल meeting तीन बजे है, चार बजे नहीं।"
-        def handler(request):
-            self.assertEqual(request.url.path, "/v1beta/interactions")
-            self.assertNotIn("test-secret", str(request.url))
-            body = json.loads(request.read())
-            self.assertFalse(body["store"])
-            self.assertEqual(body["generation_config"]["transcription_config"]["mode"], {"type": "verbatim"})
-            self.assertEqual(body["generation_config"]["transcription_config"]["language_codes"], ["hi-IN", "en-IN"])
-            self.assertEqual(body["generation_config"]["transcription_config"]["custom_vocabulary"], ["Rohan", "Kubernetes"])
-            with wave.open(io.BytesIO(base64.b64decode(body["input"][0]["data"]))) as audio:
-                self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getsampwidth(), audio.getnframes()),
-                                 (16000, 1, 2, 16000))
-            return httpx.Response(200, json={"status": "completed", "steps": [
-                {"type": "model_output", "content": [{"type": "text", "text": source}]}]})
-        backend = GeminiSpeechBackend(gemini_config(initial_prompt="Rohan, Kubernetes"), Event(), state, self.client(handler))
-        self.assertEqual(backend.recognize(chunk_for(state, Mode.TRANSLATION)), source)
-
-    def test_flash_audio_recognition_uses_audio_and_never_its_thoughts(self):
-        state = PipelineState()
-        def handler(request):
-            body = json.loads(request.read())
-            self.assertIn("inlineData", body["contents"][0]["parts"][0])
-            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [
-                {"text": "private thought", "thought": True}, {"text": "नहीं"}]}}]})
-        backend = GeminiSpeechBackend(gemini_config(dictation_model="gemini-2.5-flash"), Event(), state, self.client(handler))
-        self.assertEqual(backend.recognize(chunk_for(state, Mode.TRANSLATION)), "नहीं")
-
-    def test_audio_cloud_opt_in_and_cancel_checked_before_request(self):
-        state = PipelineState()
-        backend = GeminiSpeechBackend(gemini_config(cloud_enabled=False), Event(), state,
-                                       self.client(lambda r: self.fail("Unexpected audio upload")))
-        chunk = chunk_for(state, Mode.TRANSLATION)
-        with self.assertRaises(FatalBackendError):
-            backend.recognize(chunk)
-        backend.config = gemini_config()
-        state.invalidate()
-        with self.assertRaises(Cancelled):
-            backend.recognize(chunk)
-
-    def test_cancel_during_response_cannot_publish_old_recognition(self):
-        state = PipelineState()
-        def handler(request):
-            state.invalidate()
-            return httpx.Response(200, json={"status": "completed", "steps": []})
-        backend = GeminiSpeechBackend(gemini_config(), Event(), state, self.client(handler))
-        with self.assertRaises(Cancelled):
-            backend.recognize(chunk_for(state, Mode.TRANSLATION))
-
-    def test_same_gemini_provider_still_uses_different_live_and_dictation_backends(self):
-        worker = SpeechWorker(gemini_config(), PipelineState(), Queue(4))
-        worker._backend = worker._make_backend("gemini")
-        backend = worker._for_mode(Mode.TRANSLATION)
-        self.addCleanup(backend.close)
-        self.assertTrue(worker._backend.live)
-        self.assertFalse(backend.live)
-        self.assertIsNot(backend, worker._backend)
-
-    def test_noncompleted_interaction_is_rejected(self):
-        for data in ({"status": "requires_action"}, {"status": "failed"}, {}):
-            with self.assertRaises(ValueError):
-                interaction_text(data)
 
     def test_error_is_actionable_without_key_prefix_or_echoed_speech(self):
         secret = "SECRET_AT_TRUNCATION_BOUNDARY_1234567890"
@@ -269,16 +192,16 @@ class LiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test-secret", str(result.exception))
         self.assertEqual(len(self.socket.sent), 1)
 
-    async def test_obsolete_permanent_error_cannot_fault_new_translation_mode(self):
+    async def test_obsolete_permanent_error_cannot_fault_paused_session(self):
         faults = []
         self.worker.fault.connect(faults.append)
         async def old_session(source, identity):
-            self.state.update(mode=Mode.TRANSLATION)
+            self.state.update(paused=True)
             raise LiveFailure("Old account failure", permanent=True)
         self.worker._session = old_session
         task = asyncio.create_task(self.worker._run_async())
         try:
-            await until(lambda: self.state.snapshot().mode == Mode.TRANSLATION)
+            await until(lambda: self.state.snapshot().paused)
             await asyncio.sleep(.05)
             self.assertFalse(faults)
             self.assertFalse(task.done())
@@ -414,11 +337,10 @@ class AudioTests(unittest.TestCase):
         self.addCleanup(window.prepare_shutdown)
         window.set_partial(LivePartial(1, Source.MIC, "पहला"))
         window.set_partial(LivePartial(1, Source.MIC, "दूसरा"))
-        self.assertNotIn("पहला", window.partial_caption.text())
-        self.assertIn("दूसरा", window.partial_caption.text())
-        self.assertEqual(window.content.toPlainText(), "दूसरा")
+        self.assertEqual(window.content.accessibleDescription(), "दूसरा")
+        self.assertEqual(len(window.meeting.snapshot()), 1)
         window.clear_partials()
-        self.assertFalse(window.partial_caption.text())
+        self.assertFalse(window.meeting.snapshot())
 
 
 class CaptureIntegrationTests(unittest.TestCase):
@@ -444,7 +366,7 @@ class CaptureIntegrationTests(unittest.TestCase):
                 wait_for(lambda: all(not queue.empty() for queue in bus.queues.values()))
                 self.assertTrue(jobs.empty())
                 self.assertTrue(all(len(queue.get_nowait().pcm) == 3200 for queue in bus.queues.values()))
-                state.update(mode=Mode.TRANSLATION)
+                state.update(paused=True)
                 wait_for(lambda: all(bus.current(source) is None for source in Source))
             finally:
                 worker.request_stop()

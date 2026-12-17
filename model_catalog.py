@@ -92,9 +92,7 @@ def fetch_models(request: CatalogRequest, client=None, stop_event=None) -> tuple
                                   and name.startswith("gemini-")
                                   and not any(x in name for x in ("image", "tts", "robotics", "computer-use", "live", "transcribe")))
                         if request.stage == "live":
-                            usable = valid_speech_model(name, live=True) and any("bidigeneratecontent" == m.lower() for m in methods)
-                        elif request.stage == "dictation":
-                            usable = valid_speech_model(name) and ("transcribe" in name or "generateContent" in methods)
+                            usable = valid_speech_model(name) and any("bidigeneratecontent" == m.lower() for m in methods)
                     elif request.provider == "groq":
                         name = row.get("id", "")
                         usable = (name.startswith("whisper-") if request.stage != "text" else

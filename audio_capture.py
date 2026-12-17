@@ -8,7 +8,7 @@ import time
 from PyQt6.QtCore import QThread, pyqtSignal
 from audio_dsp import AudioProcessor
 from config import AppConfig
-from pipeline import AudioChunk, Mode, PipelineState, Source, drain, put_latest
+from pipeline import AudioChunk, PipelineState, Source, drain, put_latest
 from win32_audio import EndpointWatcher
 from microphones import MIC_LEASE, MicrophoneError, resolve_microphone
 
@@ -51,8 +51,7 @@ class AudioCaptureWorker(QThread):
 
     def _callback(self, source: Source, epoch: int, serial: int, pa_continue: int):
         def callback(data, frame_count, time_info, status_flags):
-            if (data and not self._stop_event.is_set() and self.state.accepts(epoch, source)
-                    and self.state.snapshot().mode == Mode.TRANSCRIPT):
+            if data and not self._stop_event.is_set() and self.state.accepts(epoch, source):
                 lost = put_latest(self._raw, RawFrame(source, epoch, serial, data,
                                                       time.monotonic(), bool(status_flags)))
                 if lost:
@@ -124,7 +123,7 @@ class AudioCaptureWorker(QThread):
                 if self.config.backend == "gemini" and self.live_bus:
                     self.live_bus.publish(source, live_identities[source], part.audio, part.speech_end)
                     continue
-                chunk = AudioChunk(part.audio, source, snapshot.mode, snapshot.epoch,
+                chunk = AudioChunk(part.audio, source, snapshot.epoch,
                                    part.speech_end, time.monotonic(), part.overlaps_previous)
                 if put_latest(self.chunks, chunk):
                     self._notice("Inference is behind; oldest audio discarded to stay live.")
@@ -149,7 +148,7 @@ class AudioCaptureWorker(QThread):
                     epoch = snapshot.epoch
                     retries = {s: 0.0 for s in Source}
                     backoff = {s: 0.5 for s in Source}
-                wanted = [s for s in Source if snapshot.mode == Mode.TRANSCRIPT and snapshot.accepts(s)]
+                wanted = [s for s in Source if snapshot.accepts(s)]
                 if not wanted:
                     self._stop_event.wait(0.05)
                     continue

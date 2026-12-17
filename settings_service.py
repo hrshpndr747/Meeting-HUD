@@ -10,14 +10,12 @@ from credentials import CredentialError, credential_path, validate_key, write_ke
 from preferences import ALLOWED, settings_path, write_preferences
 
 ENV_NAMES = {"backend": "HUD_BACKEND", "model": "HUD_MODEL", "device": "HUD_DEVICE",
-             "dictation_backend": "HUD_DICTATION_BACKEND", "dictation_model": "HUD_DICTATION_MODEL",
-             "text_translator": "HUD_TEXT_TRANSLATOR", "text_model": "HUD_TEXT_MODEL",
+             "chat_provider": "HUD_CHAT_PROVIDER", "text_model": "HUD_TEXT_MODEL",
              "gemini_model": "HUD_GEMINI_MODEL", "ollama_model": "HUD_OLLAMA_MODEL",
-             "cloud_enabled": "HUD_CLOUD_ENABLED", "translation_language": "HUD_TRANSLATION_LANGUAGE",
+             "cloud_enabled": "HUD_CLOUD_ENABLED",
              "transcript_language": "HUD_TRANSCRIPT_LANGUAGE", "microphone": "HUD_MICROPHONE",
              "noise_suppression": "HUD_NOISE_SUPPRESSION", "initial_prompt": "HUD_INITIAL_PROMPT",
-             "translation_streaming": "HUD_TRANSLATION_STREAMING", "translation_fast": "HUD_TRANSLATION_FAST",
-             "dictation_live_model": "HUD_DICTATION_LIVE_MODEL", "caption_font_pt": "HUD_CAPTION_FONT_PT",
+             "caption_font_pt": "HUD_CAPTION_FONT_PT",
              "caption_lines": "HUD_CAPTION_LINES"}
 
 
@@ -28,7 +26,7 @@ def save_settings(config, payload):
     if not isinstance(keys, dict) or set(keys) - {"gemini", "groq"}:
         raise ValueError("Unsupported credential fields.")
     parsed = dict(values)
-    for field in ("cloud_enabled", "noise_suppression", "translation_streaming", "translation_fast"):
+    for field in ("cloud_enabled", "noise_suppression"):
         if field in parsed:
             if parsed[field] not in ("0", "1"):
                 raise ValueError("Invalid checkbox preference.")
@@ -36,9 +34,8 @@ def save_settings(config, payload):
     for field in ("caption_font_pt", "caption_lines"):
         if field in parsed:
             parsed[field] = int(parsed[field])
-    for field in ("translation_language", "transcript_language"):
-        if field in parsed:
-            parsed[field] = language(parsed[field])
+    if "transcript_language" in parsed:
+        parsed["transcript_language"] = language(parsed["transcript_language"])
     for field, value in parsed.items():
         if ENV_NAMES[field] in os.environ and value != getattr(config, field):
             raise ValueError(f"{ENV_NAMES[field]} overrides this setting. Remove that Windows environment variable first.")
@@ -49,14 +46,14 @@ def save_settings(config, payload):
             raise ValueError(f"{variable} overrides saved credentials. Remove that environment variable first.")
         parsed[provider + "_api_key"] = value
     candidate = replace(config, **parsed)
-    providers = {candidate.backend, candidate.dictation_backend, candidate.text_translator} & {"gemini", "groq"}
+    providers = {candidate.backend, candidate.chat_provider} & {"gemini", "groq"}
     if providers:
         if not candidate.cloud_enabled:
             raise ValueError("Choose local providers or explicitly enable cloud services.")
         for provider in providers:
             if not getattr(candidate, provider + "_api_key"):
                 raise ValueError(f"The selected {provider} provider needs an API key.")
-        if candidate.text_translator == "gemini" and not candidate.gemini_model:
+        if candidate.chat_provider == "gemini" and not candidate.gemini_model:
             raise ValueError("Choose a Gemini text model first.")
     paths = [credential_path(provider) for provider in keys] + [settings_path()]
     backups = {path: path.read_bytes() if path.exists() else None for path in paths}

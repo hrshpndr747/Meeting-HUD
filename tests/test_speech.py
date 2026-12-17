@@ -10,13 +10,13 @@ import numpy as np
 
 from support import wait_for
 from config import AppConfig
-from pipeline import AudioChunk, Mode, PipelineState, Source
+from pipeline import AudioChunk, PipelineState, Source
 from speech_engine import Cancelled, FatalBackendError, GroqWhisperBackend, LocalWhisperBackend, SpeechWorker, remove_overlap
 
 
-def chunk_for(state, mode=Mode.TRANSCRIPT):
-    snapshot = state.update(ready=True, mode=mode)
-    return AudioChunk(np.zeros(16000, dtype=np.float32), Source.MIC, mode, snapshot.epoch,
+def chunk_for(state):
+    snapshot = state.update(ready=True)
+    return AudioChunk(np.zeros(16000, dtype=np.float32), Source.MIC, snapshot.epoch,
                       time.monotonic() - 0.3, time.monotonic())
 
 
@@ -70,11 +70,11 @@ class WorkerTests(unittest.TestCase):
         wait_for(lambda: not worker.isRunning())
         self.assertTrue(backend.closed)
 
-    def test_mode_change_during_inference_discards_old_result(self):
+    def test_session_change_during_inference_discards_old_result(self):
         state, queue, backend, worker, results, faults = self.start_worker()
         queue.put(chunk_for(state))
         wait_for(backend.entered.is_set)
-        state.update(mode=Mode.TRANSLATION)
+        state.invalidate()
         backend.release.set()
         worker.request_stop()
         wait_for(lambda: not worker.isRunning())
@@ -91,7 +91,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(backend.calls, 0)
         self.assertEqual(results, [])
 
-    def test_obsolete_fatal_error_does_not_fault_the_new_mode(self):
+    def test_obsolete_fatal_error_does_not_fault_the_new_session(self):
         state, queue, backend, worker, results, faults = self.start_worker()
         entered, release, completed = Event(), Event(), Event()
         worker.busy.connect(lambda active: completed.set() if not active else None)
@@ -103,7 +103,7 @@ class WorkerTests(unittest.TestCase):
         backend.recognize = failing
         queue.put(chunk_for(state))
         wait_for(entered.is_set)
-        state.update(mode=Mode.TRANSLATION)
+        state.invalidate()
         release.set()
         wait_for(completed.is_set)
         self.assertTrue(worker.isRunning())
@@ -117,8 +117,7 @@ class WorkerTests(unittest.TestCase):
 class CloudTests(unittest.TestCase):
     def backend(self, handler, prompt=""):
         state = PipelineState()
-        config = AppConfig(backend="groq", model="whisper-large-v3", dictation_backend="groq",
-                           dictation_model="whisper-large-v3", groq_api_key="test-key",
+        config = AppConfig(backend="groq", model="whisper-large-v3", transcript_language="hi", groq_api_key="test-key",
                            cloud_enabled=True, initial_prompt=prompt)
         client = httpx.Client(transport=httpx.MockTransport(handler))
         self.addCleanup(client.close)
@@ -126,13 +125,13 @@ class CloudTests(unittest.TestCase):
         backend.load()
         return backend, state
 
-    def test_translation_route_wav_and_optional_glossary(self):
+    def test_caption_route_wav_and_optional_glossary(self):
         requests = []
         def handler(request):
             requests.append(request)
             return httpx.Response(200, json={"text": " Thank you. "})
         backend, state = self.backend(handler, "Project Lotus, Rohan.")
-        self.assertEqual(backend.recognize(chunk_for(state, Mode.TRANSLATION)), "Thank you.")
+        self.assertEqual(backend.recognize(chunk_for(state)), "Thank you.")
         request = requests[0]
         body = request.read()
         self.assertEqual(request.url.path, "/openai/v1/audio/transcriptions")
@@ -185,31 +184,31 @@ class CloudTests(unittest.TestCase):
 
 
 class LocalTests(unittest.TestCase):
-    def test_both_modes_use_silero_and_translation_keeps_real_thank_you(self):
-        backend = LocalWhisperBackend(AppConfig(dictation_model="small"), lambda message: None)
+    def test_captions_use_silero_and_keep_real_thank_you(self):
+        backend = LocalWhisperBackend(AppConfig(), lambda message: None)
         calls = []
         def decode(audio, **kwargs):
             calls.append(kwargs)
             return iter([SimpleNamespace(text=" Thank you. ")]), None
         backend.model = SimpleNamespace(transcribe=decode)
         state = PipelineState()
-        for mode in Mode:
-            self.assertEqual(backend.recognize(chunk_for(state, mode)), "Thank you.")
+        for _ in range(2):
+            self.assertEqual(backend.recognize(chunk_for(state)), "Thank you.")
         self.assertTrue(all(call["vad_filter"] for call in calls))
         self.assertEqual([call["task"] for call in calls], ["transcribe", "transcribe"])
-        self.assertEqual([call["language"] for call in calls], [None, "hi"])
-        self.assertEqual([call["beam_size"] for call in calls], [1, 5])
-        self.assertEqual([call["condition_on_previous_text"] for call in calls], [False, True])
+        self.assertEqual([call["language"] for call in calls], [None, None])
+        self.assertEqual([call["beam_size"] for call in calls], [1, 1])
+        self.assertEqual([call["condition_on_previous_text"] for call in calls], [False, False])
         self.assertTrue(all("initial_prompt" not in call for call in calls))
 
     def test_glossary_is_fixed_not_accumulated_from_prior_output(self):
-        config = AppConfig(initial_prompt="Project Lotus, Rohan.", dictation_model="small")
+        config = AppConfig(initial_prompt="Project Lotus, Rohan.")
         backend = LocalWhisperBackend(config, lambda message: None)
         decoder = Mock(side_effect=lambda *args, **kwargs: (iter([SimpleNamespace(text="Unrelated output.")]), None))
         backend.model = SimpleNamespace(transcribe=decoder)
         state = PipelineState()
-        for mode in Mode:
-            backend.recognize(chunk_for(state, mode))
+        for _ in range(2):
+            backend.recognize(chunk_for(state))
         self.assertEqual([call.kwargs["initial_prompt"] for call in decoder.call_args_list],
                          [config.initial_prompt, config.initial_prompt])
 
@@ -254,7 +253,7 @@ class LocalTests(unittest.TestCase):
         state = PipelineState()
         with patch.object(backend, "_decode", side_effect=[RuntimeError("GPU failed"), "Recovered."]) as decode, patch.object(backend, "_load_on") as load:
             self.assertEqual(backend.recognize(chunk_for(state)), "Recovered.")
-        load.assert_called_once_with("cpu", "small")
+        load.assert_called_once_with("cpu")
         self.assertEqual(decode.call_count, 2)
         self.assertIn("CPU fallback", notices[0])
 

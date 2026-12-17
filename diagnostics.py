@@ -49,7 +49,6 @@ def package_report() -> dict:
 def safe_configuration(config: AppConfig) -> dict:
     return {"backend": config.backend, "model": config.model, "device": config.device,
             "cpu_threads": config.cpu_threads,
-            "translation_language": config.translation_language or "auto",
             "transcript_language": config.transcript_language or "auto",
             "min_chunk_ms": round(config.min_chunk_s * 1000),
             "max_chunk_ms": round(config.max_chunk_s * 1000),
@@ -59,15 +58,10 @@ def safe_configuration(config: AppConfig) -> dict:
             "glossary_configured": bool(config.initial_prompt),
             "groq_key_configured": bool(config.groq_api_key),
             "gemini_key_configured": bool(config.gemini_api_key), "cloud_enabled": config.cloud_enabled,
-            "dictation_backend": config.dictation_backend, "dictation_model": config.dictation_model,
-            "text_translator": config.text_translator, "ollama_model": config.ollama_model,
+            "chat_provider": config.chat_provider, "ollama_model": config.ollama_model,
             "text_model": config.text_model, "gemini_model": config.gemini_model,
-            "max_record_s": config.max_record_s,
             "selected_microphone": config.microphone or "Windows default",
             "noise_suppression": config.noise_suppression,
-            "translation_streaming": config.use_streaming_translation,
-            "translation_fast": config.translation_fast,
-            "dictation_live_model": config.dictation_live_model,
             "caption_font_pt": config.caption_font_pt, "caption_lines": config.caption_lines,
             "rnnoise_installed": Path(__file__).with_name("native").joinpath("rnnoise.dll").is_file()}
 
@@ -172,8 +166,6 @@ def _model_probe() -> dict:
     selected = []
     if config.backend == "local":
         selected.append(("live", config.model))
-    if config.dictation_backend == "local":
-        selected.append(("dictation", config.dictation_model))
     if not selected:
         return {"status": "skipped", "reason": "Model check is local-only; no cloud audio is uploaded."}
     from speech_engine import LocalWhisperBackend
@@ -194,7 +186,7 @@ def _model_probe() -> dict:
 
 def _ollama_probe() -> dict:
     config = AppConfig.from_env()
-    if config.text_translator != "ollama":
+    if config.chat_provider != "ollama":
         return {"status": "skipped", "reason": "A cloud text provider is selected; no API calls are made by diagnostics."}
     import httpx
     from network_io import request_json
